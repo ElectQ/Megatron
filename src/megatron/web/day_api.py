@@ -17,12 +17,12 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_day_token
 from ..core.db import get_session
-from ..core.engine_models import AnalysisRun
+from ..core.engine_models import AnalysisRun, PREVIEW_TRIGGERS
 from ..core.logging import get_logger
 from ..engine.bundle import BUNDLE_SCHEMA, TIERS
 from ..ingest.registry import get_source
@@ -58,7 +58,13 @@ async def _latest_bundle(session: AsyncSession, date: str, source_id: str = "") 
         (
             await session.execute(
                 select(AnalysisRun)
-                .where(AnalysisRun.status == "completed")
+                .where(
+                    AnalysisRun.status == "completed",
+                    or_(
+                        AnalysisRun.triggered_by.is_(None),
+                        AnalysisRun.triggered_by.notin_(PREVIEW_TRIGGERS),
+                    ),
+                )
                 .order_by(desc(AnalysisRun.id))
                 .limit(200)
             )
@@ -69,6 +75,8 @@ async def _latest_bundle(session: AsyncSession, date: str, source_id: str = "") 
 
     for run in rows:
         result = run.result or {}
+        if result.get("preview"):
+            continue
         if result.get("schema") != BUNDLE_SCHEMA or result.get("date") != date:
             continue
         if not source_id:

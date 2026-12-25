@@ -73,7 +73,7 @@ class WecomChannel(BaseChannel):
             if total <= 1:
                 return await self._post(self.render(result))
 
-            last_ok = True
+            sent_ok = 0
             last_status = 0
             last_error = ""
             for i, chunk in enumerate(chunks, 1):
@@ -82,12 +82,19 @@ class WecomChannel(BaseChannel):
                     content = f"# （{i}/{total}）\n\n{chunk}"
                 payload = {"msgtype": "markdown", "markdown": {"content": content}}
                 r = await self._post(payload)
-                if not r["ok"]:
-                    last_ok = False
+                if r["ok"]:
+                    sent_ok += 1
+                else:
                     last_status = r["status_code"]
                     last_error = r["error"]
                     logger.warning("wecom.split.partial_fail", chunk=i, total=total)
-            return {"ok": last_ok, "status_code": last_status, "error": last_error}
+            failed = total - sent_ok
+            return {
+                "ok": failed == 0,
+                "partial": 0 < sent_ok and failed > 0,
+                "status_code": last_status,
+                "error": last_error,
+            }
         except Exception as e:
             logger.error("channel.send_failed", kind=self.kind, error=str(e))
             return {"ok": False, "status_code": 0, "error": str(e)[:200]}

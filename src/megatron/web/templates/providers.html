@@ -24,6 +24,30 @@
     </div>
 </div>
 
+<div class="card mb-8 hidden" id="edit-provider-card">
+    <div class="card-body">
+        <h3 class="card-title">Edit provider <span id="edit-provider-id" class="text-xs text-muted"></span></h3>
+        <form id="edit-provider" class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <input type="hidden" name="id">
+            <input name="name" placeholder="Name" class="input input-bordered" required>
+            <input name="model" placeholder="Model" class="input input-bordered" required>
+            <input name="api_base" placeholder="API base (optional)" class="input input-bordered">
+            <input name="api_key" type="password" placeholder="Leave blank to keep current key" class="input input-bordered" autocomplete="new-password">
+            <input name="temperature" type="number" step="0.1" class="input input-bordered">
+            <input name="max_tokens" type="number" class="input input-bordered">
+            <label class="cursor-pointer flex items-center gap-2">
+                <input name="enabled" type="checkbox" class="checkbox checkbox-sm">
+                <span class="text-sm">{{ t('Enabled') }}</span>
+            </label>
+            <div class="md:col-span-2 flex justify-end gap-2">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="cancelEditProvider()">{{ t('Cancel') }}</button>
+                <button type="submit" class="btn btn-primary btn-sm">{{ t('Save changes') }}</button>
+            </div>
+        </form>
+        <div id="edit-result" class="mt-2"></div>
+    </div>
+</div>
+
 <div class="card">
     <div class="card-body">
         <h3 class="card-title">Configured providers ({{ providers|length }})</h3>
@@ -48,6 +72,8 @@
                     <td class="font-mono text-xs">{{ p.api_key_masked }}</td>
                     <td>{% if p.enabled %}<span class="badge badge-success badge-sm">enabled</span>{% else %}<span class="badge badge-ghost badge-sm">disabled</span>{% endif %}</td>
                     <td class="flex gap-1">
+                        <button class="btn btn-xs btn-ghost" onclick="editProvider({{ p.id }})">{{ t('Edit') }}</button>
+                        <button class="btn btn-xs btn-ghost" onclick="toggleProvider({{ p.id }}, {{ 'false' if p.enabled else 'true' }})">{{ t('Disable') if p.enabled else t('Enable') }}</button>
                         <button class="btn btn-xs btn-ghost" onclick="testProvider({{ p.id }})">Test</button>
                         <button class="btn btn-xs btn-ghost text-[var(--error)]" onclick="delProvider({{ p.id }})">Delete</button>
                     </td>
@@ -61,6 +87,7 @@
 </div>
 
 <script>
+const PROVIDERS = {{ providers|tojson }};
 document.getElementById('add-provider').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -70,6 +97,49 @@ document.getElementById('add-provider').addEventListener('submit', async (e) => 
     const r = await MG.apiSend('/api/admin/providers', 'POST', body);
     if (r.ok) { location.reload(); } else { MG.showError('add-result', await MG.errorText(r)); }
 });
+
+function editProvider(id) {
+    const p = PROVIDERS.find(x => x.id === id);
+    if (!p) return;
+    const form = document.getElementById('edit-provider');
+    form.elements.id.value = p.id;
+    form.elements.name.value = p.name || '';
+    form.elements.model.value = p.model || '';
+    form.elements.api_base.value = p.api_base || '';
+    form.elements.api_key.value = '';
+    form.elements.temperature.value = p.temperature;
+    form.elements.max_tokens.value = p.max_tokens;
+    form.elements.enabled.checked = !!p.enabled;
+    document.getElementById('edit-provider-id').textContent = '#' + p.id + ' · ' + (p.api_key_masked || '');
+    document.getElementById('edit-result').innerHTML = '';
+    document.getElementById('edit-provider-card').classList.remove('hidden');
+    form.scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+function cancelEditProvider() {
+    document.getElementById('edit-provider-card').classList.add('hidden');
+}
+document.getElementById('edit-provider').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const id = +fd.get('id');
+    const body = {
+        name: fd.get('name'),
+        model: fd.get('model'),
+        api_base: fd.get('api_base') || '',
+        temperature: parseFloat(fd.get('temperature')),
+        max_tokens: parseInt(fd.get('max_tokens'), 10),
+        enabled: fd.get('enabled') === 'on',
+    };
+    const key = fd.get('api_key');
+    if (key && key.trim()) body.api_key = key;
+    const r = await MG.apiSend(`/api/admin/providers/${id}`, 'PUT', body);
+    if (r.ok) { location.reload(); } else { MG.showError('edit-result', await MG.errorText(r)); }
+});
+
+async function toggleProvider(id, enabled) {
+    const r = await MG.apiSend(`/api/admin/providers/${id}`, 'PUT', {enabled});
+    if (r.ok) { location.reload(); } else { MG.toast('Update failed: ' + await MG.errorText(r), 'error'); }
+}
 
 async function testProvider(id) {
     const r = await MG.apiFetch(`/api/admin/providers/${id}/test`, {method: 'POST'});

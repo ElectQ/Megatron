@@ -283,6 +283,52 @@
     initCron();
   });
 
+  // ---- Resend stored run result to selected channels -------------------
+  function selectedResendChannels(runId) {
+    var box = document.querySelector('[data-resend-run="' + runId + '"]');
+    if (!box) return [];
+    return Array.from(box.querySelectorAll(".resend-ch:checked")).map(function (el) {
+      return parseInt(el.value, 10);
+    });
+  }
+  function showResendResult(runId, text) {
+    var pre = document.getElementById("resend-preview-" + runId);
+    if (!pre) return;
+    pre.classList.remove("hidden");
+    pre.textContent = text;
+  }
+  async function previewResend(runId) {
+    var ids = selectedResendChannels(runId);
+    if (!ids.length) { toast("Select at least one channel first", "error"); return; }
+    var r = await apiSend("/api/admin/runs/" + runId + "/resend/preview", "POST", {channel_ids: ids});
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) { showResendResult(runId, await errorText(r)); return; }
+    var lines = [d.note || ""];
+    (d.previews || []).forEach(function (p) {
+      lines.push("\n=== " + p.channel_name + " (" + p.kind + ") — previous attempts: " + p.previous_attempts + " ===");
+      lines.push(p.warning || "");
+      if (p.render_error) lines.push("render error: " + p.render_error);
+      else lines.push(JSON.stringify(p.payload, null, 2));
+    });
+    showResendResult(runId, lines.join("\n"));
+  }
+  async function resendRun(runId) {
+    var ids = selectedResendChannels(runId);
+    if (!ids.length) { toast("Select at least one channel first", "error"); return; }
+    var msg = "Resend this completed run's stored result to " + ids.length + " channel(s)?\n" +
+      "No source pull, no model call, original result unchanged.\n" +
+      "Every attempt is recorded. Partial success and repeated resends can duplicate messages.";
+    if (!confirm(msg)) return;
+    var r = await apiSend("/api/admin/runs/" + runId + "/resend", "POST", {channel_ids: ids});
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) { toast("Resend failed: " + await errorText(r), "error"); return; }
+    showResendResult(runId, "sent=" + d.sent + " partial=" + d.partial + " failed=" + d.failed + "\n" + (d.duplicate_warning || ""));
+    toast("Resend finished: sent=" + d.sent + " partial=" + d.partial + " failed=" + d.failed, d.failed ? "error" : (d.partial ? "info" : "success"));
+    setTimeout(function () { location.reload(); }, 1200);
+  }
+  window.previewResend = previewResend;
+  window.resendRun = resendRun;
+
   window.MG = {
     escapeHtml: escapeHtml,
     apiFetch: apiFetch,

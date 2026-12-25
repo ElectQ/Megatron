@@ -63,7 +63,7 @@
                     <td>
                         <div class="flex gap-1 justify-end">
                             <button class="btn btn-xs btn-primary" data-run-id="{{ m.id }}" data-run-name="{{ m.name }}" onclick="runModule(this)">{{ t('Run') }}</button>
-                            <button class="btn btn-xs btn-ghost" data-run-id="{{ m.id }}" data-run-name="{{ m.name }}" onclick="runModule(this, true)">test</button>
+                            <button class="btn btn-xs btn-ghost" data-run-id="{{ m.id }}" data-run-name="{{ m.name }}" onclick="runModule(this, true)" title="Preview: no source pull, no watermark change, no webhook">preview</button>
                             <a class="btn btn-xs btn-ghost" href="/ui/tasks?edit={{ m.id }}">{{ t('Edit') }}</a>
                             <a class="btn btn-xs btn-ghost" href="/ui/runs?module_id={{ m.id }}">{{ t('History') }}</a>
                             <button class="btn btn-xs btn-ghost text-[var(--error)]" onclick="delModule({{ m.id }})">{{ t('Delete') }}</button>
@@ -150,6 +150,10 @@
                         <label class="cursor-pointer flex items-center gap-2">
                             <input type="radio" name="time_mode" value="today" class="radio radio-xs" {{ 'checked' if current_tm == 'today' else '' }} onchange="toggleTimeMode()">
                             <span class="text-xs">{{ t('Today') }}</span>
+                        </label>
+                        <label class="cursor-pointer flex items-center gap-2">
+                            <input type="radio" name="time_mode" value="previous_day" class="radio radio-xs" {{ 'checked' if current_tm == 'previous_day' else '' }} onchange="toggleTimeMode()">
+                            <span class="text-xs">上一日（UTC）</span>
                         </label>
                         <label class="cursor-pointer flex items-center gap-2">
                             <input type="radio" name="time_mode" value="date" class="radio radio-xs" {{ 'checked' if current_tm == 'date' else '' }} onchange="toggleTimeMode()">
@@ -242,6 +246,32 @@
                 {% if not channels %}<p class="text-xs text-muted mt-2">{{ t('No channels configured. Results will be stored without delivery.') }}</p>{% endif %}
             </fieldset>
 
+            {% if edit_module and edit_module.filter_config.get('output_mode') == 'day_bundle' %}
+            {% set fc = edit_module.filter_config %}
+            {% set caps = fc.get('caps') or {} %}
+            {% set style = fc.get('digest_style', 'digest') %}
+            <fieldset class="rounded p-4" style="background:var(--bg-body);border:1px solid var(--border);">
+                <legend class="field-label px-1">分档与推送样式</legend>
+                <p class="text-xs text-muted mb-3">仅影响此任务下次分析和推送；预览不会发送消息。</p>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {% for key, label in [('lead_min', '推送头条下限'), ('must_see_min', '必看下限'), ('must_see_max', '必看上限'), ('recommend_max', '推荐上限'), ('skim_max', '速览上限')] %}
+                    <div>
+                        <label for="cap-{{ key }}" class="field-label">{{ label }}</label>
+                        <input id="cap-{{ key }}" name="{{ key }}" type="number" min="0" step="1" class="input input-bordered w-full" value="{{ caps.get(key, '') }}" placeholder="全局：{{ global_caps.get(key, 0) }}">
+                    </div>
+                    {% endfor %}
+                    <div>
+                        <label for="digest-style" class="field-label">推送模板</label>
+                        <select id="digest-style" name="digest_style" class="select select-bordered w-full">
+                            {% if not digests|selectattr('style', 'equalto', style)|list %}<option value="{{ style }}" selected>{{ style }}（当前）</option>{% endif %}
+                            {% for d in digests %}<option value="{{ d.style }}" {{ 'selected' if d.style == style else '' }}>{{ d.display_name }}{% if not d.is_active %}（未启用）{% endif %}</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+                <p class="text-xs text-muted mt-2">留空继承全局策略；上限填 0 表示不限制，下限填 0 表示不强制补足。下限过高可能使实际数量超过上限。模板可在摘要模板页面编辑。</p>
+            </fieldset>
+            {% endif %}
+
             <!-- Execution -->
             <fieldset class="rounded p-4" style="background:var(--bg-body);border:1px solid var(--border);">
                 <legend class="field-label px-1"><span class="inline-flex items-center gap-1.5">{{ secicon('clock') }}{{ t('Execution mode') }}</span></legend>
@@ -327,9 +357,26 @@ document.getElementById('module-form').addEventListener('submit', async (e) => {
     const filter_config = {
         ...(ORIG_FILTER_CONFIG || {}),
         time_mode: timeMode,
-        filters: [],
         max_items: +fd.get('max_items') || 0,
     };
+    if (fd.has('digest_style')) {
+        filter_config.digest_style = fd.get('digest_style');
+        const caps = {...(filter_config.caps || {})};
+        for (const key of ['lead_min', 'must_see_min', 'must_see_max', 'recommend_max', 'skim_max']) {
+            const value = (fd.get(key) || '').trim();
+            if (value === '') delete caps[key];
+            else {
+                const n = Number(value);
+                if (!Number.isInteger(n) || n < 0) {
+                    MG.showError('form-result', '分档数量必须是 ≥ 0 的整数。');
+                    return;
+                }
+                caps[key] = n;
+            }
+        }
+        if (Object.keys(caps).length) filter_config.caps = caps;
+        else delete filter_config.caps;
+    }
     delete filter_config.target_date;
     delete filter_config.date_from;
     delete filter_config.date_to;
@@ -364,12 +411,14 @@ document.getElementById('module-form').addEventListener('submit', async (e) => {
 async function runModule(btn, test = false) {
     const id = btn.dataset.runId;
     const name = btn.dataset.runName || ('#' + id);
-    const mode = test ? 'test mode (DingTalk only)' : 'production mode (configured channels)';
-    if (!confirm('Run task "' + name + '" now?\n' + mode + '\nThis will call the LLM and may incur cost.')) return;
+    const mode = test
+        ? 'PREVIEW mode: isolated — no source pull, no watermark change, no webhook delivery, agent tools (fetch_url etc.) and enrichment disabled.\nThe result is marked as a preview and is NOT used by the day/public pages.'
+        : 'production mode: pulls the source and delivers to the configured channels';
+    if (!confirm('Run task "' + name + '" now?\n' + mode + '\nIt still calls the real LLM and may incur real cost.')) return;
     btn.disabled = true; btn.textContent = '...';
     const r = await MG.apiFetch(`/api/admin/modules/${id}/run${test ? '?test=true' : ''}`, {method: 'POST'});
     const d = await r.json().catch(() => ({}));
-    btn.disabled = false; btn.textContent = test ? 'test' : 'Run';
+    btn.disabled = false; btn.textContent = test ? 'preview' : 'Run';
     if (r.ok && (d.status === 'queued' || d.status === 'running' || d.status === 'completed')) {
         location.href = '/ui/runs?module_id=' + id;
     } else {

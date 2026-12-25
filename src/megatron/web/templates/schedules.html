@@ -18,8 +18,8 @@
                     <tr>
                         <th>Task ID</th>
                         <th>Name</th>
-                        <th>Cron</th>
-                        <th>Next run</th>
+                        <th>Cron (UTC)</th>
+                        <th>Next run (UTC)</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -35,6 +35,122 @@
             </table>
         </div>
         {% if not schedules %}<div class="empty-state">No active schedules. Set a cron expression in a task to register one.</div>{% endif %}
+    </div>
+</div>
+
+<div class="card mb-8">
+    <div class="card-body">
+        <h3 class="card-title">Recovery status</h3>
+        <div class="alert alert-info mt-2 mb-4">
+            <div class="text-xs">
+                <strong>Timezone:</strong> all cron triggers and next-run times are UTC.<br>
+                <strong>Misfire grace:</strong> {{ status.misfire_grace_seconds|default(300) }}s, coalesce=true, max_instances=1 — {{ status.misfire_note|default('misfire grace only covers in-process delays; it does not cover process downtime.') }}<br>
+                <strong>Scope:</strong> {{ status.scope_note|default('Only the most recent scheduled fire time per module is checked; manual/test runs do not count.') }}<br>
+                <strong>Recovery:</strong> "Run now" runs the module's CURRENT time window — it does NOT backfill the original missed/failed scheduled date, and may produce another day's content or duplicate a push.<br>
+                <strong>Single instance:</strong> {{ status.single_instance|default('one scheduler process only') }}
+            </div>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="table table-sm">
+                <thead>
+                    <tr>
+                        <th>Module</th>
+                        <th>Cron (UTC)</th>
+                        <th>Latest scheduled fire status</th>
+                        <th>Previous scheduled fire (UTC)</th>
+                        <th>Next run (UTC)</th>
+                        <th>Last scheduled run (analysis)</th>
+                        <th>Current window</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for st in status.modules|default([]) %}
+                <tr>
+                    <td class="font-mono text-sm">{{ st.module_name }}</td>
+                    <td class="text-xs font-mono">{{ st.schedule_cron or '-' }}</td>
+                    <td>
+                        {% if st.state == 'ok' %}<span class="badge badge-success badge-xs">ok</span>
+                        {% elif st.state == 'missed' %}<span class="badge badge-error badge-xs">missed</span>
+                        {% elif st.state == 'failed' %}<span class="badge badge-error badge-xs">failed / needs attention</span>
+                        {% elif st.state == 'acquiring' %}<span class="badge badge-warning badge-xs">waiting for source data</span>
+                        {% elif st.state == 'invalid' %}<span class="badge badge-error badge-xs">invalid cron</span>
+                        {% else %}<span class="badge badge-ghost badge-xs">manual</span>{% endif %}
+                    </td>
+                    <td class="text-xs whitespace-nowrap">{{ (st.previous_fire or '')[:19]|replace('T',' ') or '-' }}</td>
+                    <td class="text-xs whitespace-nowrap">{{ (st.next_run or '')[:19]|replace('T',' ') or '-' }}</td>
+                    <td class="text-xs">
+                        {% if st.last_scheduled_run %}
+                        #{{ st.last_scheduled_run.id }} · {{ st.last_scheduled_run.status }} · schedule
+                        {% if st.last_scheduled_run.started_at %} · {{ st.last_scheduled_run.started_at[:19]|replace('T',' ') }}{% endif %}
+                        {% if st.last_scheduled_run.error %}<div class="text-[var(--error)]">{{ st.last_scheduled_run.error[:120] }}</div>{% endif %}
+                        {% else %}<span class="text-muted">none</span>{% endif %}
+                    </td>
+                    <td class="text-xs text-secondary">{{ st.current_window }}</td>
+                    <td>
+                        {% if st.state in ('missed', 'failed') and st.recovery_allowed %}
+                        <button class="btn btn-xs btn-primary" onclick="recoverModule({{ st.module_id }}, '{{ st.module_name }}', '{{ st.current_window }}')">Run now (current window)</button>
+                        {% elif st.state == 'acquiring' %}
+                        <span class="text-xs text-muted">Already waiting — not starting another run</span>
+                        {% elif st.state in ('missed', 'failed') and not st.recovery_allowed %}
+                        <button class="btn btn-xs btn-primary" disabled>Run now disabled</button>
+                        <div class="text-xs text-[var(--error)] mt-1">{{ st.recovery_block_reason }}</div>
+                        {% else %}<span class="text-xs text-muted">-</span>{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% if not (status.modules|default([])) %}<div class="empty-state">No scheduled modules.</div>{% endif %}
+
+        {% if status.acquiring|default([]) %}
+        <h4 class="text-sm font-semibold mt-5 mb-2">Acquire waiting ({{ status.acquiring|length }})</h4>
+        <div class="overflow-x-auto">
+            <table class="table table-xs">
+                <thead><tr><th>Module</th><th>Source</th><th>Attempt</th><th>Since</th><th>Next retry</th></tr></thead>
+                <tbody>
+                {% for a in status.acquiring %}
+                <tr>
+                    <td class="font-mono text-xs">{{ a.module_name }}</td>
+                    <td class="font-mono text-xs">{{ a.source_id }}</td>
+                    <td class="text-xs">{{ a.attempt }} / {{ a.max_attempts }}</td>
+                    <td class="text-xs">{{ a.since[:19]|replace('T',' ') }}</td>
+                    <td class="text-xs">{{ (a.next_retry_at or '')[:19]|replace('T',' ') or '-' }}</td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+
+        {% if status.interrupted_runs|default([]) %}
+        <h4 class="text-sm font-semibold mt-5 mb-2">Scheduled runs interrupted by restart ({{ status.interrupted_runs|length }})</h4>
+        <div class="overflow-x-auto">
+            <table class="table table-xs">
+                <thead><tr><th>Run</th><th>Module</th><th>Started</th><th>Error</th><th>Current window</th><th>Action</th></tr></thead>
+                <tbody>
+                {% for r in status.interrupted_runs %}
+                <tr>
+                    <td class="text-xs">#{{ r.run_id }}</td>
+                    <td class="font-mono text-xs">{{ r.module_name }}</td>
+                    <td class="text-xs">{{ (r.started_at or '')[:19]|replace('T',' ') }}</td>
+                    <td class="text-xs text-[var(--error)]">{{ r.error }}</td>
+                    <td class="text-xs text-secondary">{{ r.current_window }}</td>
+                    <td>
+                        {% if r.recovery_allowed %}
+                        <button class="btn btn-xs btn-ghost" onclick="recoverModule({{ r.module_id }}, '{{ r.module_name }}', '{{ r.current_window }}')">Run now (current window)</button>
+                        {% else %}
+                        <button class="btn btn-xs btn-primary" disabled>Run now disabled</button>
+                        <div class="text-xs text-[var(--error)] mt-1">{{ r.recovery_block_reason }}</div>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
     </div>
 </div>
 
@@ -78,6 +194,18 @@
 </div>
 
 <script>
+async function recoverModule(moduleId, name, windowText) {
+    if (!confirm('Run "' + name + '" now?\nThis runs the module\'s CURRENT time window (' + (windowText || 'current window') + ') — it does NOT backfill the original missed/failed scheduled date, so it may analyse a different day and produce different content.\nIt pulls the source, calls the LLM and delivers to configured channels — it may also duplicate a push if a result was already delivered.')) return;
+    const r = await MG.apiFetch(`/api/admin/modules/${moduleId}/run`, {method: 'POST'});
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) {
+        MG.toast('Queued run #' + d.run_id, 'success');
+        setTimeout(() => { location.href = '/ui/runs?module_id=' + moduleId; }, 800);
+    } else {
+        MG.toast('Recovery failed: ' + await MG.errorText(r), 'error');
+    }
+}
+
 async function reloadSchedules() {
     const r = await MG.apiFetch('/api/admin/schedules/reload', {method: 'POST'});
     const d = await r.json().catch(() => ({}));

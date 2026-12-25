@@ -12,6 +12,12 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# A "test" run is an isolated, side-effect-free preview: it must never pull a
+# source, advance a watermark or deliver to a channel, and the day/public pages
+# must not treat its output as the day's official result.
+PREVIEW_TRIGGERS = ("test", "preview")
+
+
 class LLMProvider(Base):
     __tablename__ = "llm_providers"
 
@@ -136,6 +142,8 @@ class DeliveryLog(Base):
     channel_name: Mapped[str] = mapped_column(String(64), default="")
     status: Mapped[str] = mapped_column(String(16), default="pending")
     error: Mapped[str] = mapped_column(Text, default="")
+    # "auto" = part of the analysis run, "resend" = an operator's manual retry.
+    triggered_by: Mapped[str] = mapped_column(String(16), default="auto")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
@@ -212,10 +220,14 @@ class SystemSetting(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     base_url: Mapped[str] = mapped_column(String(256), default="")
+    # Proactive failure alerts are opt-in and go to one existing channel.
+    alert_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    alert_channel_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
 __all__ = [
+    "PREVIEW_TRIGGERS",
     "LLMProvider",
     "PromptTemplate",
     "AnalysisModule",

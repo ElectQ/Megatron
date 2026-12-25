@@ -23,7 +23,30 @@
     </div>
 </div>
 
-<div class="card">
+<div class="card mb-8 hidden" id="edit-channel-card">
+    <div class="card-body">
+        <h3 class="card-title">Edit channel <span id="edit-channel-id" class="text-xs text-muted"></span></h3>
+        <form id="edit-channel" class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <input type="hidden" name="id">
+            <input name="name" placeholder="Channel name" class="input input-bordered" required>
+            <select name="kind" id="edit-kind" class="select select-bordered" onchange="updateEditConfigFields(true)">
+                {% for k in opts.kinds %}<option value="{{ k }}">{{ k }}</option>{% endfor %}
+            </select>
+            <div id="edit-config-fields" class="md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-3"></div>
+            <label class="cursor-pointer flex items-center gap-2">
+                <input name="enabled" type="checkbox" class="checkbox checkbox-sm">
+                <span class="text-sm">{{ t('Enabled') }}</span>
+            </label>
+            <div class="md:col-span-2 flex justify-end gap-2">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="cancelEditChannel()">{{ t('Cancel') }}</button>
+                <button type="submit" class="btn btn-primary btn-sm">{{ t('Save changes') }}</button>
+            </div>
+        </form>
+        <div id="edit-result" class="mt-2"></div>
+    </div>
+</div>
+
+<div class="card mb-8">
     <div class="card-body">
         <h3 class="card-title">Configured channels ({{ channels|length }})</h3>
         <div class="overflow-x-auto">
@@ -48,8 +71,11 @@
                         {% for k, v in ch.config_masked.items() %}{{ k }}={{ v }} {% endfor %}
                     </td>
                     <td>{% if ch.enabled %}<span class="badge badge-success badge-sm">enabled</span>{% else %}<span class="badge badge-ghost badge-sm">disabled</span>{% endif %}</td>
-                    <td class="flex gap-1">
+                    <td class="flex gap-1 flex-wrap">
+                        <button class="btn btn-xs btn-ghost" onclick="editChannel({{ ch.id }})">{{ t('Edit') }}</button>
+                        <button class="btn btn-xs btn-ghost" onclick="toggleChannel({{ ch.id }}, {{ 'false' if ch.enabled else 'true' }})">{{ t('Disable') if ch.enabled else t('Enable') }}</button>
                         <button class="btn btn-xs btn-ghost" onclick="testChannel({{ ch.id }})">Test</button>
+                        <button class="btn btn-xs btn-ghost" onclick="showDeliveries({{ ch.id }}, '{{ ch.name }}')">Log</button>
                         <button class="btn btn-xs btn-ghost text-[var(--error)]" onclick="delChannel({{ ch.id }})">Delete</button>
                     </td>
                 </tr>
@@ -61,22 +87,45 @@
     </div>
 </div>
 
+<div class="card hidden" id="delivery-log-card">
+    <div class="card-body">
+        <div class="flex items-center justify-between mb-2">
+            <h3 class="card-title">Delivery log · <span id="delivery-log-title"></span></h3>
+            <button class="btn btn-xs btn-ghost" onclick="document.getElementById('delivery-log-card').classList.add('hidden')">Close</button>
+        </div>
+        <div id="delivery-log-body" class="text-xs"></div>
+    </div>
+</div>
+
 <script>
+const CHANNELS = {{ channels|tojson }};
 const SCHEMAS = {
-    telegram: [{key:'bot_token', label:'Bot Token', type:'password'}, {key:'chat_id', label:'Chat ID'}],
-    feishu: [{key:'webhook_url', label:'Webhook URL', type:'password'}],
-    wecom: [{key:'webhook_url', label:'Webhook URL', type:'password'}],
-    dingtalk: [{key:'webhook_url', label:'Webhook URL', type:'password'}, {key:'secret', label:'Secret (optional)', type:'password'}],
-    wechat_mp: [{key:'appid', label:'公众号 AppID', type:'password'}, {key:'appsecret', label:'公众号 AppSecret', type:'password'}],
+    telegram: [{key:'bot_token', label:'Bot Token', type:'password', required:true}, {key:'chat_id', label:'Chat ID', required:true}],
+    feishu: [{key:'webhook_url', label:'Webhook URL', type:'password', required:true}],
+    wecom: [{key:'webhook_url', label:'Webhook URL', type:'password', required:true}],
+    dingtalk: [{key:'webhook_url', label:'Webhook URL', type:'password', required:true}, {key:'secret', label:'Secret (optional)', type:'password'}],
+    wechat_mp: [{key:'appid', label:'公众号 AppID', type:'password', required:true}, {key:'appsecret', label:'公众号 AppSecret', type:'password', required:true}],
 };
+
+function configInputs(fields, existing, isEdit) {
+    return fields.map(f => {
+        const old = existing ? existing[f.key] : undefined;
+        let placeholder = f.label;
+        let value = '';
+        if (isEdit) {
+            if (f.type === 'password') {
+                placeholder = old ? f.label + ' — leave blank to keep current' : f.label;
+            } else if (old != null) {
+                value = old;
+            }
+        }
+        return `<input name="cfg_${f.key}" placeholder="${placeholder}" type="${f.type||'text'}" value="${MG.escapeHtml(value)}" class="input input-bordered" ${f.required && !isEdit ? 'required' : ''}>`;
+    }).join('');
+}
 
 function updateConfigFields() {
     const kind = document.getElementById('ch-kind').value;
-    const container = document.getElementById('config-fields');
-    const fields = SCHEMAS[kind] || [];
-    container.innerHTML = fields.map(f =>
-        `<input name="cfg_${f.key}" placeholder="${f.label}" type="${f.type||'text'}" class="input input-bordered">`
-    ).join('');
+    document.getElementById('config-fields').innerHTML = configInputs(SCHEMAS[kind] || [], null, false);
 }
 updateConfigFields();
 
@@ -91,11 +140,88 @@ document.getElementById('add-channel').addEventListener('submit', async (e) => {
     if (r.ok) { location.reload(); } else { MG.showError('add-result', await MG.errorText(r)); }
 });
 
+let editingChannel = null;
+
+function updateEditConfigFields(kindChanged) {
+    const kind = document.getElementById('edit-kind').value;
+    const existing = editingChannel && editingChannel.kind === kind ? (editingChannel.config_masked || {}) : {};
+    document.getElementById('edit-config-fields').innerHTML = configInputs(SCHEMAS[kind] || [], existing, true);
+}
+
+function editChannel(id) {
+    const ch = CHANNELS.find(x => x.id === id);
+    if (!ch) return;
+    editingChannel = ch;
+    const form = document.getElementById('edit-channel');
+    form.elements.id.value = ch.id;
+    form.elements.name.value = ch.name || '';
+    document.getElementById('edit-kind').value = ch.kind;
+    form.elements.enabled.checked = !!ch.enabled;
+    updateEditConfigFields(false);
+    document.getElementById('edit-channel-id').textContent = '#' + ch.id;
+    document.getElementById('edit-result').innerHTML = '';
+    document.getElementById('edit-channel-card').classList.remove('hidden');
+    form.scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+function cancelEditChannel() {
+    editingChannel = null;
+    document.getElementById('edit-channel-card').classList.add('hidden');
+}
+
+document.getElementById('edit-channel').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const id = +fd.get('id');
+    const kind = document.getElementById('edit-kind').value;
+    const config = {};
+    (SCHEMAS[kind]||[]).forEach(f => {
+        const v = fd.get('cfg_'+f.key);
+        if (f.type === 'password') {
+            if (v && v.trim()) config[f.key] = v;  // blank keeps the stored secret
+        } else {
+            config[f.key] = v || '';
+        }
+    });
+    const body = {
+        name: fd.get('name'),
+        kind: kind,
+        config: config,
+        enabled: fd.get('enabled') === 'on',
+    };
+    const r = await MG.apiSend(`/api/admin/channels/${id}`, 'PUT', body);
+    if (r.ok) { location.reload(); } else { MG.showError('edit-result', await MG.errorText(r)); }
+});
+
+async function toggleChannel(id, enabled) {
+    const r = await MG.apiSend(`/api/admin/channels/${id}`, 'PUT', {enabled});
+    if (r.ok) { location.reload(); } else { MG.toast('Update failed: ' + await MG.errorText(r), 'error'); }
+}
+
 async function testChannel(id) {
     const r = await MG.apiFetch(`/api/admin/channels/${id}/test`, {method: 'POST'});
     const d = await r.json().catch(() => ({}));
     MG.toast(d.ok ? 'Sent (HTTP '+d.status_code+')' : 'Failed: ' + (d.error || 'HTTP '+d.status_code), d.ok ? 'success' : 'error');
 }
+
+async function showDeliveries(id, name) {
+    const r = await MG.apiFetch(`/api/admin/channels/${id}/deliveries`);
+    const rows = await r.json().catch(() => []);
+    document.getElementById('delivery-log-title').textContent = name;
+    const body = document.getElementById('delivery-log-body');
+    if (!r.ok) { body.textContent = 'Failed to load log'; }
+    else if (!rows.length) { body.textContent = 'No delivery attempts yet.'; }
+    else {
+        body.innerHTML = '<table class="table table-xs"><thead><tr><th>Run</th><th>Status</th><th>By</th><th>Error</th><th>At</th></tr></thead><tbody>'
+            + rows.map(l => {
+                const note = l.status === 'unknown' ? ' <span class="text-[var(--warning)]">结果不确定，请人工确认是否送达后再补发</span>' : '';
+                return `<tr><td>#${l.run_id}</td><td><span class="badge badge-xs">${MG.escapeHtml(l.status)}</span>${note}</td><td>${MG.escapeHtml(l.triggered_by)}</td><td>${MG.escapeHtml(l.error || '')}</td><td>${MG.escapeHtml((l.created_at || '').slice(0,19))}</td></tr>`;
+            }).join('')
+            + '</tbody></table>';
+    }
+    document.getElementById('delivery-log-card').classList.remove('hidden');
+    document.getElementById('delivery-log-card').scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+
 async function delChannel(id) {
     if (!confirm('Delete this channel?')) return;
     const r = await MG.apiFetch(`/api/admin/channels/${id}`, {method: 'DELETE'});

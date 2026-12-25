@@ -264,13 +264,15 @@ async def items_redirect():
 
 @router.get("/tasks", response_class=HTMLResponse, dependencies=[Depends(admin_auth)])
 async def tasks_page(request: Request, edit: int | None = None):
-    modules, providers, prompts, channels, opts, stats_rows = await asyncio.gather(
+    modules, providers, prompts, channels, opts, stats_rows, digests, policy = await asyncio.gather(
         _api_get(request, "/api/admin/modules"),
         _api_get(request, "/api/admin/providers"),
         _api_get(request, "/api/admin/prompts"),
         _api_get(request, "/api/admin/channels"),
         _api_get(request, "/api/admin/modules/options"),
         _api_get(request, "/api/admin/stats/per-module"),
+        _api_get(request, "/api/admin/digests"),
+        _api_get(request, "/api/admin/policy"),
     )
     stats = {row["module_id"]: row for row in stats_rows} if isinstance(stats_rows, list) else {}
     edit_module = next((m for m in modules if m["id"] == edit), None) if edit else None
@@ -284,6 +286,8 @@ async def tasks_page(request: Request, edit: int | None = None):
         channels=channels,
         opts=opts,
         stats=stats,
+        digests=digests,
+        global_caps=policy.get("caps", {}) if isinstance(policy, dict) else {},
         edit_module=edit_module,
     )
 
@@ -340,11 +344,19 @@ async def channels_page(request: Request):
 
 @router.get("/schedules", response_class=HTMLResponse, dependencies=[Depends(admin_auth)])
 async def schedules_page(request: Request):
-    schedules, modules = await asyncio.gather(
+    schedules, modules, status = await asyncio.gather(
         _api_get(request, "/api/admin/schedules"),
         _api_get(request, "/api/admin/modules"),
+        _api_get(request, "/api/admin/schedules/status"),
     )
-    return _render(request, "schedules.html", "schedules", schedules=schedules, modules=modules)
+    return _render(
+        request,
+        "schedules.html",
+        "schedules",
+        schedules=schedules,
+        modules=modules,
+        status=status if isinstance(status, dict) else {},
+    )
 
 
 @router.get("/runs", response_class=HTMLResponse, dependencies=[Depends(admin_auth)])
@@ -361,21 +373,26 @@ async def runs_page(
     if date:
         params["date"] = date
     qs = urllib.parse.urlencode(params)
-    runs = await _api_get(request, f"/api/admin/runs?{qs}")
+    runs, channels = await asyncio.gather(
+        _api_get(request, f"/api/admin/runs?{qs}"),
+        _api_get(request, "/api/admin/channels"),
+    )
     return _render(
         request,
         "runs.html",
         "tasks",
         runs=runs,
+        channels=channels,
         filters={"date": date},
     )
 
 
 @router.get("/data/sources", response_class=HTMLResponse, dependencies=[Depends(admin_auth)])
 async def data_sources_page(request: Request):
-    mcp_servers, source_configs = await asyncio.gather(
+    mcp_servers, source_configs, sources = await asyncio.gather(
         _api_get(request, "/api/admin/mcp-servers"),
         _api_get(request, "/api/admin/source-configs"),
+        _api_get(request, "/api/admin/sources"),
     )
     return _render(
         request,
@@ -383,6 +400,7 @@ async def data_sources_page(request: Request):
         "data_sources",
         mcp_servers=mcp_servers,
         source_configs=source_configs,
+        sources=sources if isinstance(sources, dict) else {"sources": []},
     )
 
 
@@ -400,12 +418,16 @@ async def data_analyzed_page(
     if date:
         params["date"] = date
     qs = urllib.parse.urlencode(params)
-    runs = await _api_get(request, f"/api/admin/runs?{qs}")
+    runs, channels = await asyncio.gather(
+        _api_get(request, f"/api/admin/runs?{qs}"),
+        _api_get(request, "/api/admin/channels"),
+    )
     return _render(
         request,
         "analyzed.html",
         "data_analyzed",
         runs=runs,
+        channels=channels,
         filters={"date": date, "module_id": module_id},
     )
 

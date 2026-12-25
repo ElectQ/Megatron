@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import func, select
@@ -16,6 +18,21 @@ PULL_JOB_PREFIX = "pull_"
 
 DEFAULT_PULL_CRON = "0 6 * * *"
 
+# All cron expressions and next-run times are interpreted in UTC. APScheduler's
+# misfire grace only covers a delay while this process is alive (e.g. a blocked
+# event loop); it does NOT fire triggers missed while the process was down —
+# see `schedule_status()` for that visible, manually recoverable state.
+SCHEDULER_TIMEZONE = "UTC"
+MISFIRE_GRACE_SECONDS = 300
+SINGLE_INSTANCE_JOB_DEFAULTS = {
+    "coalesce": True,
+    "max_instances": 1,
+    "misfire_grace_time": MISFIRE_GRACE_SECONDS,
+}
+
+# In-memory view of scheduled jobs currently waiting in the acquire loop.
+_acquire_state: dict[int, dict] = {}
+
 # Acquire-with-retry (§ scheduled analysis of a polled source).
 # A scheduled task for a polled 'today' source may fire before the day's upstream
 # bundle has landed (GitHub Actions cron can lag hours). Instead of analysing an
@@ -30,8 +47,21 @@ ACQUIRE_RETRY_SECONDS = 3600
 def get_scheduler() -> AsyncIOScheduler:
     global _scheduler
     if _scheduler is None:
-        _scheduler = AsyncIOScheduler(timezone="UTC")
+        _scheduler = AsyncIOScheduler(
+            timezone=timezone.utc,
+            job_defaults=dict(SINGLE_INSTANCE_JOB_DEFAULTS),
+        )
     return _scheduler
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 async def poll_source(source_id: str) -> tuple[int, int]:
@@ -151,7 +181,7 @@ async def _load_pull_jobs(scheduler: AsyncIOScheduler) -> int:
                 continue  # http_push sources come to us
             cron = (sc.config or {}).get("cron") or DEFAULT_PULL_CRON
             try:
-                trigger = CronTrigger.from_crontab(cron)
+                trigger = CronTrigger.from_crontab(cron, timezone=SCHEDULER_TIMEZONE)
             except Exception as e:
                 logger.warning("scheduler.pull.bad_cron", source=sc.name, cron=cron, error=str(e))
                 continue
@@ -162,6 +192,7 @@ async def _load_pull_jobs(scheduler: AsyncIOScheduler) -> int:
                 id=f"{PULL_JOB_PREFIX}{sc.name}",
                 name=f"pull:{sc.name}",
                 replace_existing=True,
+                **SINGLE_INSTANCE_JOB_DEFAULTS,
             )
             count += 1
             logger.info(
@@ -205,45 +236,65 @@ async def _run_module_job(module_id: int, module_name: str) -> None:
         await _do_module_run(module_id, module_name)
         return
 
-    for attempt in range(1, ACQUIRE_MAX_ATTEMPTS + 1):
-        try:
-            await poll_source(source_id)
-        except Exception as e:  # a failed pull is one failed attempt, not a crash
-            logger.error(
-                "scheduler.acquire.pull_failed",
-                module=module_name,
-                source=source_id,
-                attempt=attempt,
-                error=str(e),
-            )
+    _acquire_state[module_id] = {
+        "module_id": module_id,
+        "module_name": module_name,
+        "source_id": source_id,
+        "attempt": 1,
+        "max_attempts": ACQUIRE_MAX_ATTEMPTS,
+        "since": _utcnow().isoformat(),
+        "next_retry_at": None,
+    }
+    try:
+        for attempt in range(1, ACQUIRE_MAX_ATTEMPTS + 1):
+            state = _acquire_state.get(module_id)
+            if state is not None:
+                state["attempt"] = attempt
+                state["next_retry_at"] = (
+                    (_utcnow() + timedelta(seconds=ACQUIRE_RETRY_SECONDS)).isoformat()
+                    if attempt < ACQUIRE_MAX_ATTEMPTS
+                    else None
+                )
+            try:
+                await poll_source(source_id)
+            except Exception as e:  # a failed pull is one failed attempt, not a crash
+                logger.error(
+                    "scheduler.acquire.pull_failed",
+                    module=module_name,
+                    source=source_id,
+                    attempt=attempt,
+                    error=str(e),
+                )
 
-        if await _target_present(module_id):
+            if await _target_present(module_id):
+                logger.info(
+                    "scheduler.acquire.ready",
+                    module=module_name,
+                    source=source_id,
+                    attempt=attempt,
+                )
+                await _do_module_run(module_id, module_name)
+                return
+
             logger.info(
-                "scheduler.acquire.ready",
+                "scheduler.acquire.not_ready",
                 module=module_name,
                 source=source_id,
                 attempt=attempt,
+                of=ACQUIRE_MAX_ATTEMPTS,
             )
-            await _do_module_run(module_id, module_name)
-            return
+            if attempt < ACQUIRE_MAX_ATTEMPTS:
+                await asyncio.sleep(ACQUIRE_RETRY_SECONDS)
 
-        logger.info(
-            "scheduler.acquire.not_ready",
+        logger.warning(
+            "scheduler.acquire.exhausted",
             module=module_name,
             source=source_id,
-            attempt=attempt,
-            of=ACQUIRE_MAX_ATTEMPTS,
+            attempts=ACQUIRE_MAX_ATTEMPTS,
         )
-        if attempt < ACQUIRE_MAX_ATTEMPTS:
-            await asyncio.sleep(ACQUIRE_RETRY_SECONDS)
-
-    logger.warning(
-        "scheduler.acquire.exhausted",
-        module=module_name,
-        source=source_id,
-        attempts=ACQUIRE_MAX_ATTEMPTS,
-    )
-    await _record_failed_day(module_id, module_name)
+        await _record_failed_day(module_id, module_name)
+    finally:
+        _acquire_state.pop(module_id, None)
 
 
 async def _do_module_run(module_id: int, module_name: str) -> None:
@@ -386,7 +437,7 @@ async def _record_failed_day(module_id: int, module_name: str) -> None:
     Run History, and (having no result) nothing is pushed."""
     from datetime import datetime, timezone
 
-    from .core.engine_models import AnalysisRun
+    from .core.engine_models import AnalysisModule, AnalysisRun
 
     now = datetime.now(timezone.utc)
     msg = (
@@ -394,18 +445,32 @@ async def _record_failed_day(module_id: int, module_name: str) -> None:
         f"(每 {ACQUIRE_RETRY_SECONDS // 60} 分钟一次)后仍无今日数据,取消当天分析。"
     )
     async with async_session_factory() as session:
-        session.add(
-            AnalysisRun(
-                module_id=module_id,
-                status="failed",
-                triggered_by="schedule",
-                error=msg,
-                started_at=now,
-                finished_at=now,
-            )
+        module = await session.get(AnalysisModule, module_id)
+        source_id = module.source if module else ""
+        run = AnalysisRun(
+            module_id=module_id,
+            status="failed",
+            triggered_by="schedule",
+            error=msg,
+            started_at=now,
+            finished_at=now,
         )
+        session.add(run)
         await session.commit()
+        await session.refresh(run)
+        run_id = run.id
     logger.warning("scheduler.acquire.day_failed", module=module_name, module_id=module_id)
+    from .engine.alerts import notify_acquire_exhausted
+
+    await notify_acquire_exhausted(
+        module_id=module_id,
+        module_name=module_name,
+        source_id=source_id,
+        attempts=ACQUIRE_MAX_ATTEMPTS,
+        interval_minutes=ACQUIRE_RETRY_SECONDS // 60,
+        run_id=run_id,
+        message=msg,
+    )
 
 
 async def _load_module_schedules(scheduler: AsyncIOScheduler) -> int:
@@ -429,7 +494,7 @@ async def _load_module_schedules(scheduler: AsyncIOScheduler) -> int:
             if not cron:
                 continue
             try:
-                trigger = CronTrigger.from_crontab(cron)
+                trigger = CronTrigger.from_crontab(cron, timezone=SCHEDULER_TIMEZONE)
             except Exception as e:
                 logger.warning(
                     "scheduler.bad_cron",
@@ -445,6 +510,7 @@ async def _load_module_schedules(scheduler: AsyncIOScheduler) -> int:
                 id=f"{MODULE_JOB_PREFIX}{module.id}",
                 name=f"module:{module.name}",
                 replace_existing=True,
+                **SINGLE_INSTANCE_JOB_DEFAULTS,
             )
             count += 1
             logger.info(
@@ -464,6 +530,233 @@ async def reload_module_schedules() -> int:
         return 0
     return await _load_module_schedules(scheduler)
 
+
+def acquire_state() -> list[dict]:
+    """Scheduled jobs currently waiting in the acquire retry loop."""
+    return [dict(v) for v in _acquire_state.values()]
+
+
+def previous_fire_time(cron: str, now: datetime | None = None) -> datetime | None:
+    """Latest UTC fire time of ``cron`` at or before ``now`` (None if invalid)."""
+    now = _aware(now) or _utcnow()
+    try:
+        trigger = CronTrigger.from_crontab(cron, timezone=SCHEDULER_TIMEZONE)
+    except Exception:
+        return None
+    for days_back in range(0, 370):
+        day_start = (now - timedelta(days=days_back)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        nxt = trigger.get_next_fire_time(None, day_start)
+        best = None
+        guard = 0
+        while nxt is not None and nxt <= now and guard < 5000:
+            best = nxt
+            nxt = trigger.get_next_fire_time(nxt, nxt + timedelta(seconds=1))
+            guard += 1
+        if best is not None:
+            return _aware(best)
+    return None
+
+
+def _current_window(module, now: datetime) -> tuple[str, str | None, datetime | None]:
+    """Describe the window a manual "Run now" would analyse, and its anchor date."""
+    fc = module.filter_config or {}
+    mode = fc.get("time_mode", "today")
+    today = now.strftime("%Y-%m-%d")
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    if mode == "previous_day":
+        return f"previous_day ({yesterday} UTC)", yesterday, None
+    if mode == "date":
+        target = fc.get("target_date") or today
+        return f"date ({target})", target, None
+    if mode == "range":
+        date_from = fc.get("date_from") or today
+        date_to = fc.get("date_to") or today
+        return f"range ({date_from}..{date_to})", None, None
+    if mode == "rolling":
+        hours = int(fc.get("window_hours", 24))
+        start = now - timedelta(hours=hours)
+        return f"rolling last {hours}h (since {start.isoformat()})", None, start
+    return f"today ({today} UTC)", today, None
+
+
+def _recovery_info(module, prev: datetime | None, now: datetime, acquiring: bool) -> dict:
+    """Say what "Run now" actually does, and block it when it would mislead."""
+    desc, target_date, rolling_start = _current_window(module, now)
+    fc = module.filter_config or {}
+    mode = fc.get("time_mode", "today")
+    allowed = True
+    reason = ""
+    if acquiring:
+        allowed = False
+        reason = "Already waiting in the acquire loop; starting another run could duplicate a push."
+    elif prev is None:
+        allowed = False
+        reason = "No valid previous fire time to recover."
+    elif mode == "rolling":
+        if rolling_start is not None and prev < rolling_start:
+            allowed = False
+            reason = "The current rolling window no longer covers the missed fire time."
+    elif mode == "range":
+        date_from = fc.get("date_from") or now.strftime("%Y-%m-%d")
+        date_to = fc.get("date_to") or now.strftime("%Y-%m-%d")
+        prev_date = prev.strftime("%Y-%m-%d")
+        if not (date_from <= prev_date <= date_to):
+            allowed = False
+            reason = (
+                f"Current window is {date_from}..{date_to}, which does not include the missed "
+                f"date {prev_date}."
+            )
+    else:
+        prev_date = prev.strftime("%Y-%m-%d")
+        if target_date != prev_date:
+            allowed = False
+            reason = (
+                f"Current window targets {target_date}, but the missed fire was {prev_date}. "
+                "Running now would analyse a different day, not backfill that date."
+            )
+    return {
+        "current_window": desc,
+        "recovery_allowed": allowed,
+        "recovery_block_reason": reason,
+        "recovery_label": "Run now (current window only — not the original date)",
+    }
+
+
+async def schedule_status(now: datetime | None = None) -> dict:
+    """Visible recovery view for the latest scheduled fire of each module.
+
+    Manual and preview runs deliberately do not count as scheduled results:
+    letting them cover a missed trigger would hide the gap. Only the most
+    recent fire time is checked; older missed fires are not enumerated.
+    """
+    from .core.engine_models import AnalysisModule, AnalysisRun
+
+    now = _aware(now) or _utcnow()
+    scheduler = get_scheduler()
+    jobs = {j.id: j for j in scheduler.get_jobs()}
+    async with async_session_factory() as session:
+        modules = (
+            (
+                await session.execute(
+                    select(AnalysisModule)
+                    .where(AnalysisModule.enabled.is_(True))
+                    .order_by(AnalysisModule.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        module_ids = [m.id for m in modules]
+        runs = (
+            (
+                await session.execute(
+                    select(AnalysisRun)
+                    .where(AnalysisRun.module_id.in_(module_ids))
+                    .order_by(AnalysisRun.id.desc())
+                    .limit(2000)
+                )
+            )
+            .scalars()
+            .all()
+            if module_ids
+            else []
+        )
+
+    by_module: dict[int, list] = {}
+    for r in runs:
+        by_module.setdefault(r.module_id, []).append(r)
+
+    out = []
+    interrupted = []
+    for m in modules:
+        cron = (m.schedule_cron or "").strip()
+        prev = previous_fire_time(cron, now) if cron else None
+        acquiring = m.id in _acquire_state
+        recovery = _recovery_info(m, prev, now, acquiring)
+        # Only schedule-triggered runs are evidence about a scheduled fire.
+        scheduled = [
+            r for r in by_module.get(m.id, []) if r.triggered_by == "schedule"
+        ]
+        recent = []
+        if prev is not None:
+            for r in scheduled:
+                started = _aware(r.started_at)
+                if started is not None and started >= prev:
+                    recent.append(r)
+        for r in scheduled:
+            if r.status == "failed" and "interrupted by restart" in (r.error or ""):
+                interrupted.append(
+                    {
+                        "run_id": r.id,
+                        "module_id": m.id,
+                        "module_name": m.name,
+                        "started_at": _aware(r.started_at).isoformat()
+                        if r.started_at
+                        else None,
+                        "error": r.error,
+                        **recovery,
+                    }
+                )
+                break
+        job = jobs.get(f"{MODULE_JOB_PREFIX}{m.id}")
+        last = scheduled[0] if scheduled else None
+        state = "manual"
+        if cron and prev is None:
+            state = "invalid"
+        elif cron:
+            if acquiring:
+                state = "acquiring"
+            elif any(r.status in ("completed", "running", "queued") for r in recent):
+                state = "ok"
+            elif any(r.status == "failed" for r in recent):
+                state = "failed"
+            else:
+                state = "missed"
+        out.append(
+            {
+                "module_id": m.id,
+                "module_name": m.name,
+                "schedule_cron": cron,
+                "state": state,
+                "previous_fire": prev.isoformat() if prev else None,
+                "next_run": job.next_run_time.isoformat()
+                if job and getattr(job, "next_run_time", None)
+                else None,
+                "last_scheduled_run": {
+                    "id": last.id,
+                    "status": last.status,
+                    "triggered_by": last.triggered_by,
+                    "started_at": _aware(last.started_at).isoformat()
+                    if last.started_at
+                    else None,
+                    "error": last.error or "",
+                }
+                if last
+                else None,
+                **recovery,
+            }
+        )
+    return {
+        "timezone": SCHEDULER_TIMEZONE,
+        "misfire_grace_seconds": MISFIRE_GRACE_SECONDS,
+        "scope": "latest_scheduled_fire_only",
+        "scope_note": (
+            "Only the most recent scheduled fire time per enabled module is checked. "
+            "Manual/test/preview runs do not count as scheduled results, and older "
+            "missed fires are not enumerated."
+        ),
+        "misfire_note": (
+            "misfire grace only covers a delay while the process is alive; it does not fire "
+            "triggers missed during process downtime. Only the latest missed fire may be "
+            "listed, and manual recovery runs the module's current window — not the original date."
+        ),
+        "single_instance": "max_instances=1 and coalesce=True (one scheduler process only)",
+        "modules": out,
+        "acquiring": acquire_state(),
+        "interrupted_runs": interrupted,
+    }
 
 def list_schedules() -> list[dict]:
     """Return all scheduled jobs for display."""
@@ -515,4 +808,7 @@ __all__ = [
     "reload_pull_jobs",
     "poll_source",
     "list_schedules",
+    "schedule_status",
+    "previous_fire_time",
+    "acquire_state",
 ]

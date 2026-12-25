@@ -61,10 +61,15 @@ async def lifespan(app: FastAPI):
     from ..core.db import async_session_factory
     from ..engine.runner import reset_interrupted_runs
 
+    from ..engine.delivery import recover_unfinished_deliveries
+
     async with async_session_factory() as session:
         recovered = await reset_interrupted_runs(session)
+        unknown_deliveries = await recover_unfinished_deliveries(session)
     if recovered:
         logger.info("app.reset_interrupted_runs", count=recovered)
+    if unknown_deliveries:
+        logger.warning("app.marked_unknown_deliveries", count=unknown_deliveries)
 
     if settings.scheduler_enabled:
         start_scheduler()

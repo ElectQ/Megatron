@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.logging import get_logger
+from ..core.engine_models import PREVIEW_TRIGGERS
 from ..core.models import ItemRecord
 from ..core.security import decrypt_secret
 from ..core.types import Item
@@ -85,9 +86,14 @@ async def reset_interrupted_runs(session) -> int:
     The active-run guard blocks new runs while one is queued/running; without
     this sweep a single crash mid-run would block that module forever.
     """
-    from ..core.engine_models import AnalysisRun
+    from ..core.engine_models import AnalysisModule, AnalysisRun
     from sqlalchemy import update
 
+    active = (
+        await session.execute(
+            select(AnalysisRun).where(AnalysisRun.status.in_(ACTIVE_RUN_STATUSES))
+        )
+    ).scalars().all()
     result = await session.execute(
         update(AnalysisRun)
         .where(AnalysisRun.status.in_(ACTIVE_RUN_STATUSES))
@@ -98,7 +104,50 @@ async def reset_interrupted_runs(session) -> int:
         )
     )
     await session.commit()
-    return result.rowcount or 0
+    count = result.rowcount or 0
+    if active:
+        module_ids = {r.module_id for r in active}
+        names = {
+            m.id: m.name
+            for m in (
+                await session.execute(
+                    select(AnalysisModule).where(AnalysisModule.id.in_(module_ids))
+                )
+            )
+            .scalars()
+            .all()
+        }
+        from .alerts import notify_run_failure
+
+        # A run interrupted mid-delivery already gets a "delivery unknown" alert
+        # from recover_unfinished_deliveries; don't send a second message.
+        from ..core.engine_models import DeliveryLog
+
+        mids = [r.id for r in active]
+        mid_delivery = set(
+            (
+                await session.execute(
+                    select(DeliveryLog.run_id).where(
+                        DeliveryLog.run_id.in_(mids), DeliveryLog.status == "sending"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        for r in active:
+            if r.triggered_by in PREVIEW_TRIGGERS or r.id in mid_delivery:
+                continue
+            await notify_run_failure(
+                module_id=r.module_id,
+                module_name=names.get(r.module_id, f"#{r.module_id}"),
+                run_id=r.id,
+                error="interrupted by restart",
+                triggered_by=r.triggered_by,
+                context="restart recovery",
+            )
+    return count
 
 
 class ModuleRunner:
@@ -175,12 +224,32 @@ class ModuleRunner:
             run.error = f"Module {run.module_id} not found"
             run.finished_at = datetime.now(timezone.utc)
             await self.session.commit()
+            if run.triggered_by not in PREVIEW_TRIGGERS:
+                from .alerts import notify_run_failure
+
+                await notify_run_failure(
+                    module_id=run.module_id,
+                    module_name=(run.module_snapshot or {}).get("name", f"#{run.module_id}"),
+                    run_id=run.id,
+                    error=run.error,
+                    triggered_by=run.triggered_by,
+                )
             raise ValueError(run.error)
         if not module.enabled:
             run.status = "failed"
             run.error = f"Module '{module.name}' is disabled"
             run.finished_at = datetime.now(timezone.utc)
             await self.session.commit()
+            if run.triggered_by not in PREVIEW_TRIGGERS:
+                from .alerts import notify_run_failure
+
+                await notify_run_failure(
+                    module_id=module.id,
+                    module_name=module.name,
+                    run_id=run.id,
+                    error=run.error,
+                    triggered_by=run.triggered_by,
+                )
             raise ValueError(run.error)
 
         run.status = "running"
@@ -191,6 +260,8 @@ class ModuleRunner:
     async def _execute_run(self, module, run) -> dict:
         started = time.time()
         self._warnings: list[dict] = []
+        self._preview = run.triggered_by in PREVIEW_TRIGGERS
+        self._preview_warned: set[str] = set()
         # The operative filtering policy (caps + politics), DB row → file fallback.
         # Fetched once so the sync _effective_caps helper can read it.
         from ..profile.policy import resolve_policy
@@ -206,7 +277,10 @@ class ModuleRunner:
             # selection window on a COPY — never mutate the persisted
             # module.filter_config (the JSON column isn't change-tracked and an
             # accidental persist would lock the task to a fixed date forever).
-            latest_date = await self._refresh_data(module, run)
+            # A preview is read-only against sources: no MCP backfill, no
+            # watermark advance, no network fetch of any kind.
+            preview = self._preview
+            latest_date = None if preview else await self._refresh_data(module, run)
             effective_fc = dict(module.filter_config or {})
             if latest_date and effective_fc.get("time_mode") in (None, "today", "date"):
                 effective_fc = {**effective_fc, "time_mode": "date", "target_date": latest_date}
@@ -224,7 +298,10 @@ class ModuleRunner:
 
             if not items:
                 run.status = "completed"
-                run.result = {"briefing": "无数据", "items": [], "warnings": self._warnings}
+                result = {"briefing": "无数据", "items": [], "warnings": self._warnings}
+                if preview:
+                    _mark_preview(result)
+                run.result = result
                 run.finished_at = datetime.now(timezone.utc)
                 run.duration_sec = time.time() - started
                 await self.session.commit()
@@ -309,6 +386,8 @@ class ModuleRunner:
                     )
             if self._warnings:
                 result["warnings"] = self._warnings
+            if preview:
+                _mark_preview(result)
             run.prompt_tokens = tokens_in
             run.completion_tokens = tokens_out
             run.total_cost_usd = round(cost, 6)
@@ -319,7 +398,7 @@ class ModuleRunner:
             run.duration_sec = round(time.time() - started, 3)
             await self.session.commit()
 
-            deliveries = await self._deliver(module, run, result)
+            deliveries = [] if preview else await self._deliver(module, run, result)
             if deliveries:
                 result["deliveries"] = deliveries
 
@@ -344,6 +423,16 @@ class ModuleRunner:
             run.duration_sec = round(time.time() - started, 3)
             await self.session.commit()
             logger.error("runner.failed", module_id=module.id, run_id=run.id, error=run.error)
+            if run.triggered_by not in PREVIEW_TRIGGERS:
+                from .alerts import notify_run_failure
+
+                await notify_run_failure(
+                    module_id=module.id,
+                    module_name=module.name,
+                    run_id=run.id,
+                    error=run.error,
+                    triggered_by=run.triggered_by,
+                )
             raise
 
     async def _source_binding(self, module) -> SourceBinding:
@@ -637,12 +726,20 @@ class ModuleRunner:
         }
 
         # Enrichment is fetched once for the whole run: batches re-render the
-        # prompt, and README reads must not repeat per batch.
+        # prompt, and README reads must not repeat per batch. A preview must
+        # not reach out to the network, so it skips the enrichment entirely.
         item_context = None
         if module.source == "github_followee_feed":
-            from .github_enrich import github_repo_context
+            if getattr(self, "_preview", False):
+                self._preview_warn(
+                    "preview_enrichment_disabled",
+                    "Preview mode skips GitHub README/star enrichment (external network access).",
+                )
+                item_context = {}
+            else:
+                from .github_enrich import github_repo_context
 
-            item_context = await github_repo_context(records)
+                item_context = await github_repo_context(records)
 
         batches = [
             records[i : i + batch_size] for i in range(0, len(records), batch_size)
@@ -804,6 +901,16 @@ class ModuleRunner:
         """Record a run-level warning. Surfaced in run.result['warnings']."""
         self._warnings.append({"code": code, "message": message, **fields})
         logger.warning(f"runner.{code}", **fields)
+
+    def _preview_warn(self, code: str, message: str, **fields) -> None:
+        """Record a preview-safety warning once per run."""
+        warned = getattr(self, "_preview_warned", None)
+        if warned is None:
+            warned = self._preview_warned = set()
+        if code in warned:
+            return
+        warned.add(code)
+        self._warn(code, message, **fields)
 
     async def _refresh_data(self, module, run) -> str | None:
         """Bring the day's data in, if this source needs it. Returns the latest date.
@@ -1086,9 +1193,15 @@ class ModuleRunner:
         if item_context is None:
             item_context = {}
             if module.source == "github_followee_feed":
-                from .github_enrich import github_repo_context
+                if getattr(self, "_preview", False):
+                    self._preview_warn(
+                        "preview_enrichment_disabled",
+                        "Preview mode skips GitHub README/star enrichment (external network access).",
+                    )
+                else:
+                    from .github_enrich import github_repo_context
 
-                item_context = await github_repo_context(records)
+                    item_context = await github_repo_context(records)
         snapshot = {
             "id": tmpl.id,
             "name": tmpl.name,
@@ -1205,6 +1318,22 @@ class ModuleRunner:
         from ..plugins.tools.base import ToolSet
 
         backend = (module.agent_backend or "none").strip()
+        if getattr(self, "_preview", False):
+            # Preview must not call external tools (fetch_url, etc.). Run the
+            # same single-shot prompt with no tools and say so on the run.
+            if backend and backend != "none":
+                self._preview_warn(
+                    "preview_tools_disabled",
+                    f"Preview mode disabled agent backend '{backend}' and its tools "
+                    "(e.g. fetch_url) to avoid external side effects.",
+                    backend=backend,
+                    tools=[t.get("name") for t in (module.tools_config or []) if isinstance(t, dict)],
+                )
+            resp = await llm.chat(
+                [{"role": "user", "content": prompt_str}],
+                response_format={"type": "json_object"} if json_mode else None,
+            )
+            return resp.content, resp.prompt_tokens, resp.completion_tokens, resp.cost_usd, []
         if backend == "none" or backend == "":
             resp = await llm.chat(
                 [{"role": "user", "content": prompt_str}],
@@ -1243,21 +1372,7 @@ class ModuleRunner:
         cannot be forgotten on the way to the webhook — which is how `parse_error`
         went missing and every channel's error branch became dead code.
         """
-        from ..plugins.webhooks.base import AnalysisResult
-        from .bundle import BUNDLE_SCHEMA, push_items
-
-        is_bundle = result.get("schema") == BUNDLE_SCHEMA
-        return AnalysisResult(
-            briefing=result.get("briefing", ""),
-            # For a bundle the channels only ever see the capped push subset; the
-            # rest of the day lives on the day page.
-            items=push_items(result) if is_bundle else result.get("items", []),
-            raw=result,
-            run_id=run.id,
-            module_name=module.name,
-            report_markdown=result.get("report_markdown", ""),
-            parse_error=result.get("parse_error", ""),
-        )
+        return analysis_result_for(run, result, module.name)
 
     async def _deliver(self, module, run, result: dict) -> list[dict]:
         """Push to the module's channels.
@@ -1268,11 +1383,12 @@ class ModuleRunner:
         """
         from .delivery import DeliveryService
 
+        if run.triggered_by in PREVIEW_TRIGGERS or result.get("preview"):
+            return []
         ar = self._analysis_result(module, run, result)
         try:
             service = DeliveryService(self.session)
-            only_kinds = ("dingtalk",) if run.triggered_by == "test" else None
-            return await service.deliver(module, run, ar, only_kinds=only_kinds)
+            return await service.deliver(module, run, ar)
         except Exception as e:
             logger.error("runner.delivery_failed", run_id=run.id, error=str(e))
             return []
@@ -1337,6 +1453,34 @@ class ModuleRunner:
         return " ".join(out)[:200] if out else markdown[:200]
 
 
+def _mark_preview(result: dict) -> None:
+    result["preview"] = True
+    result["preview_notice"] = (
+        "Preview only: no source pull, no watermark change, no webhook delivery; "
+        "not used as the day/public official result."
+    )
+
+
+def analysis_result_for(run, result: dict, module_name: str = ""):
+    """Build the channel-facing result from a stored run, without re-analysis."""
+    from ..plugins.webhooks.base import AnalysisResult
+    from .bundle import BUNDLE_SCHEMA, push_items
+
+    result = result or {}
+    is_bundle = result.get("schema") == BUNDLE_SCHEMA
+    return AnalysisResult(
+        briefing=result.get("briefing", ""),
+        # For a bundle the channels only ever see the capped push subset; the
+        # rest of the day lives on the day page.
+        items=push_items(result) if is_bundle else result.get("items", []),
+        raw=result,
+        run_id=run.id,
+        module_name=module_name,
+        report_markdown=result.get("report_markdown", ""),
+        parse_error=result.get("parse_error", ""),
+    )
+
+
 def _record_to_item(rec: ItemRecord) -> Item:
     return Item(
         id=rec.item_id,
@@ -1365,6 +1509,8 @@ def _run_summary(run) -> dict:
         "run_id": run.id,
         "module_id": run.module_id,
         "status": run.status,
+        "triggered_by": run.triggered_by,
+        "preview": run.triggered_by in PREVIEW_TRIGGERS,
         "input_count": run.input_count,
         "prompt_tokens": run.prompt_tokens,
         "completion_tokens": run.completion_tokens,
@@ -1380,4 +1526,9 @@ def _run_summary(run) -> dict:
     }
 
 
-__all__ = ["ACTIVE_RUN_STATUSES", "ActiveRunExists", "ModuleRunner"]
+__all__ = [
+    "ACTIVE_RUN_STATUSES",
+    "ActiveRunExists",
+    "ModuleRunner",
+    "analysis_result_for",
+]

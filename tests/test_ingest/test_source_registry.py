@@ -214,3 +214,23 @@ async def test_to_api_returns_audience_as_a_list_and_masks_headers():
     body = to_api(sc)
     assert body["audience"] == ["personal"]
     assert body["config"]["fetch"]["headers"] == {"Authorization": "***"}
+
+
+@pytest.mark.asyncio
+async def test_invalid_yaml_aborts_sync_and_preserves_existing_sources(sources_dir):
+    async with async_session_factory() as session:
+        await sync_from_dir(session, sources_dir)
+        before = await get_source(session, "hn_frontpage")
+        before_url = before.config["fetch"]["url"]
+        before_enabled = before.enabled
+
+        (sources_dir / "broken.yaml").write_text("source_id: BAD UPPER\nadapter: nope\n")
+        result = await sync_from_dir(session, sources_dir)
+
+        assert result["aborted"] is True
+        assert result["created"] == 0 and result["updated"] == 0 and result["disabled"] == 0
+        assert result["errors"]
+
+        after = await get_source(session, "hn_frontpage")
+        assert after.enabled is before_enabled is True
+        assert after.config["fetch"]["url"] == before_url

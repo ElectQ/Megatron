@@ -199,6 +199,13 @@ _ZH: dict[str, str] = {
     "Private source — locked.": "私有源 —— 已锁定。",
     "This source is private — it never reaches the public blog, whatever its items say. Its day page is reachable only with the capability token. To change that, set the source's audience to public in its config.": "这个源是私有的 —— 无论条目怎么标,它永远不会出现在公开博客上;日刊页只能凭令牌链接访问。要改变这一点,需要在源的配置里把 audience 设为 public。",
     "No analysed days yet. Run a task first — anything it marks public shows up here.": "还没有已分析的日子。先跑一次任务 —— 它标为公开的内容会出现在这里。",
+    # System settings — failure alerts
+    "Failure alerts": "失败告警",
+    "Send a proactive alert to one existing delivery channel when a run fails, scheduled acquisition retries are exhausted, or an official delivery fails or ends unknown. Off by default; preview runs never alert.": "当运行失败、定时采集重试耗尽，或正式渠道投递失败/状态未知时，向一个已有的推送渠道主动发送告警。默认关闭；预览运行不会告警。",
+    "Enable failure alerts": "启用失败告警",
+    "Alert channel": "告警渠道",
+    "Select an existing channel": "选择一个已有通道",
+    "The configured alert channel no longer exists. Select another channel or disable alerts.": "当前配置的告警通道已不存在，请重新选择通道或关闭告警。",
     # Card titles
     "New template": "新建模板",
     "Add MCP Server": "添加 MCP 服务器",

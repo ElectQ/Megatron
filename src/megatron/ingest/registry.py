@@ -145,11 +145,27 @@ async def sync_specs(session: AsyncSession, specs: list[SourceSpec]) -> dict[str
 
 
 async def sync_from_dir(session: AsyncSession, sources_dir: str | Path) -> dict[str, Any]:
-    specs, errors = load_specs(sources_dir)
+    root = Path(sources_dir)
+    if not root.is_dir():
+        msg = f"{root}: sources directory is missing"
+        logger.error("sources.dir_missing", path=str(root))
+        return {"created": 0, "updated": 0, "disabled": 0, "errors": [msg], "aborted": True}
+    specs, errors = load_specs(root)
     for err in errors:
         logger.error("sources.spec_invalid", path=str(err.path), error=str(err))
+    if errors:
+        # Validate everything before touching the registry: a broken file must
+        # never disable or overwrite a source that is currently working.
+        logger.error("sources.sync_aborted", errors=len(errors))
+        return {
+            "created": 0,
+            "updated": 0,
+            "disabled": 0,
+            "errors": [str(e) for e in errors],
+            "aborted": True,
+        }
     counts = await sync_specs(session, specs)
-    return {**counts, "errors": [str(e) for e in errors]}
+    return {**counts, "errors": []}
 
 
 # --------------------------------------------------------------------- queries

@@ -9,6 +9,7 @@ that is pushing to it.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
@@ -30,14 +31,39 @@ async def list_all(
     enabled_only: bool = False,
     session: AsyncSession = Depends(get_session),
 ):
+    from ..core.models import PullState
+    from ..ingest.spec import POLLED_ADAPTERS
+
     rows = await list_sources(session, adapter=adapter or None, enabled_only=enabled_only)
-    return {"sources": [to_api(sc) for sc in rows], "sources_dir": settings.sources_dir}
+    state_map = {
+        st.source: st for st in (await session.execute(select(PullState))).scalars().all()
+    }
+    out = []
+    for sc in rows:
+        body = to_api(sc)
+        st = state_map.get(sc.name)
+        body.update(
+            {
+                "pollable": sc.adapter in POLLED_ADAPTERS,
+                "cron": (sc.config or {}).get("cron", ""),
+                "watermark": st.last_date if st else "",
+                "last_pull_at": st.last_pull_at.isoformat() if st and st.last_pull_at else None,
+            }
+        )
+        out.append(body)
+    return {"sources": out, "sources_dir": settings.sources_dir}
 
 
 @router.post("/reload")
 async def reload_specs(session: AsyncSession = Depends(get_session)):
-    """Re-read sources/*.yaml and project it onto the registry."""
+    """Re-read sources/*.yaml, then reload pull jobs only if validation passed."""
+    from ..scheduler import reload_pull_jobs
+
     result = await sync_from_dir(session, settings.sources_dir)
+    if not result.get("errors"):
+        result["pull_jobs"] = await reload_pull_jobs()
+    else:
+        result["pull_jobs"] = 0
     logger.info("sources.reloaded", **{k: v for k, v in result.items() if k != "errors"})
     return result
 
@@ -52,6 +78,35 @@ async def arrivals(date: str = "", session: AsyncSession = Depends(get_session))
         "date": date or None,
         "arrivals": [a.to_api() for a in rows],
         "missing": [a.source_id for a in rows if a.status == "missing"],
+    }
+
+
+@router.post("/{source_id}/pull")
+async def pull_one(source_id: str, session: AsyncSession = Depends(get_session)):
+    """Poll one enabled pull source now (manual operator recovery)."""
+    from ..ingest.spec import POLLED_ADAPTERS
+    from ..scheduler import poll_source
+
+    sc = await get_source(session, source_id)
+    if sc is None:
+        raise HTTPException(status_code=404, detail=f"Unknown source '{source_id}'")
+    if not sc.enabled:
+        raise HTTPException(status_code=400, detail=f"Source '{source_id}' is disabled")
+    if sc.adapter not in POLLED_ADAPTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Source '{source_id}' uses adapter '{sc.adapter}' and is not pollable",
+        )
+    try:
+        ingested, duplicated = await poll_source(sc.name)
+    except Exception as e:
+        logger.error("sources.manual_pull_failed", source=source_id, error=str(e))
+        return {"ok": False, "source_id": sc.name, "error": str(e)[:500]}
+    return {
+        "ok": True,
+        "source_id": sc.name,
+        "ingested": ingested,
+        "duplicated": duplicated,
     }
 
 

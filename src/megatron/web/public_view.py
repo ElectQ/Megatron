@@ -36,10 +36,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..core.engine_models import AnalysisRun, PublicationOverride
+from ..core.engine_models import PREVIEW_TRIGGERS, AnalysisRun, PublicationOverride
 from ..core.models import ItemRecord, SourceConfig
 from ..engine.bundle import BUNDLE_SCHEMA, MUST_SEE
 from .media_proxy import proxied
@@ -199,7 +199,13 @@ async def latest_bundles(session: AsyncSession, limit_runs: int = 300) -> list[d
         (
             await session.execute(
                 select(AnalysisRun)
-                .where(AnalysisRun.status == "completed")
+                .where(
+                    AnalysisRun.status == "completed",
+                    or_(
+                        AnalysisRun.triggered_by.is_(None),
+                        AnalysisRun.triggered_by.notin_(PREVIEW_TRIGGERS),
+                    ),
+                )
                 .order_by(desc(AnalysisRun.id))
                 .limit(limit_runs)
             )
@@ -211,6 +217,8 @@ async def latest_bundles(session: AsyncSession, limit_runs: int = 300) -> list[d
     out: list[dict] = []
     for run in rows:
         result = run.result or {}
+        if result.get("preview"):
+            continue
         if result.get("schema") != BUNDLE_SCHEMA:
             continue
         source_id = result.get("source_id") or ""

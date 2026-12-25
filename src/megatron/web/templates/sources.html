@@ -126,6 +126,63 @@
     </div>
 </div>
 
+<!-- YAML Source Registry (file is the truth) -->
+<div class="card mb-8">
+    <div class="card-body">
+        <div class="flex items-center justify-between mb-2 gap-2 flex-wrap">
+            <h3 class="card-title">YAML sources <span class="text-xs text-muted">({{ sources.sources|length }}) · {{ sources.sources_dir }}</span></h3>
+            <button class="btn btn-sm btn-ghost" onclick="reloadSources()">Reload YAML</button>
+        </div>
+        <p class="text-xs text-muted mb-3">
+            config/sources/*.yaml is authoritative. Reload validates every file first: on any error the sync is aborted,
+            existing sources and pull jobs stay untouched. Cron times are UTC.
+        </p>
+        <div id="source-reload-result" class="mb-3"></div>
+        <div class="overflow-x-auto">
+            <table class="table table-sm">
+                <thead>
+                    <tr>
+                        <th>Source</th>
+                        <th>Adapter</th>
+                        <th>Audience</th>
+                        <th>Status</th>
+                        <th>Cron (UTC)</th>
+                        <th>Watermark</th>
+                        <th>Last pull</th>
+                        <th>Last sync</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for s in sources.sources %}
+                <tr>
+                    <td>
+                        <div class="font-mono text-sm">{{ s.source_id }}</div>
+                        <div class="text-xs text-muted">{{ s.display_name }} · {{ s.managed_by }}</div>
+                    </td>
+                    <td><span class="badge badge-ghost badge-xs">{{ s.adapter }}</span></td>
+                    <td class="text-xs">{{ (s.audience or [])|join(', ') }}</td>
+                    <td>{% if s.enabled %}<span class="badge badge-success badge-xs">enabled</span>{% else %}<span class="badge badge-ghost badge-xs">disabled</span>{% endif %}</td>
+                    <td class="text-xs font-mono">{{ s.cron or '-' }}</td>
+                    <td class="text-xs font-mono">{{ s.watermark or '-' }}</td>
+                    <td class="text-xs whitespace-nowrap">{{ (s.last_pull_at or '')[:16]|replace('T',' ') or '-' }}</td>
+                    <td class="text-xs whitespace-nowrap">{{ (s.last_sync_at or '')[:16]|replace('T',' ') or '-' }}</td>
+                    <td>
+                        {% if s.enabled and s.pollable %}
+                        <button class="btn btn-xs btn-ghost" onclick="pullSource('{{ s.source_id }}')">Pull now</button>
+                        {% else %}
+                        <span class="text-xs text-muted">-</span>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% if not sources.sources %}<div class="empty-state">No YAML sources registered.</div>{% endif %}
+    </div>
+</div>
+
 <!-- Source Configs -->
 <div class="card">
     <div class="card-body">
@@ -268,6 +325,27 @@ async function deleteServer(id) {
     if (!confirm('Delete this MCP server? All associated source configs will be removed.')) return;
     const r = await MG.apiFetch(`/api/admin/mcp-servers/${id}`, {method: 'DELETE'});
     if (r.ok) { location.reload(); } else { MG.toast('Delete failed: ' + await MG.errorText(r), 'error'); }
+}
+
+async function reloadSources() {
+    const r = await MG.apiFetch('/api/admin/sources/reload', {method: 'POST'});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { MG.showError('source-reload-result', await MG.errorText(r)); return; }
+    if ((d.errors || []).length) {
+        MG.showError('source-reload-result', 'Reload aborted — existing sources preserved: ' + d.errors.join(' | '));
+        return;
+    }
+    MG.showSuccess('source-reload-result', `Synced: created=${d.created} updated=${d.updated} disabled=${d.disabled} pull_jobs=${d.pull_jobs}`);
+    setTimeout(() => location.reload(), 800);
+}
+
+async function pullSource(sourceId) {
+    const r = await MG.apiFetch(`/api/admin/sources/${encodeURIComponent(sourceId)}/pull`, {method: 'POST'});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { MG.toast('Pull failed: ' + await MG.errorText(r), 'error'); return; }
+    if (d.ok === false) { MG.toast('Pull failed: ' + (d.error || 'unknown error'), 'error'); return; }
+    MG.toast(`Pulled ${d.source_id}: ingested=${d.ingested} duplicated=${d.duplicated}`, 'success');
+    setTimeout(() => location.reload(), 900);
 }
 </script>
 {% endblock %}

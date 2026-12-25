@@ -19,20 +19,26 @@ router = APIRouter(prefix="/api/admin/modules", tags=["modules"])
 
 async def _execute_run_background(run_id: int, module_id: int) -> None:
     from ..core.db import async_session_factory
+    from ..core.engine_models import AnalysisRun, PREVIEW_TRIGGERS
     from ..core.logging import get_logger
     from ..engine.runner import ModuleRunner
     from ..scheduler import pull_module_source
 
     logger = get_logger(__name__)
+    # Preview runs are isolated: never pull the source or touch its watermark.
+    async with async_session_factory() as session:
+        run = await session.get(AnalysisRun, run_id)
+        preview = bool(run and run.triggered_by in PREVIEW_TRIGGERS)
     # Fetch the source before analysing. Analysis reads the DB, and a polled
     # source's day may not have landed there yet — without this, clicking Run on a
     # fresh day truthfully reports "no data" while the data sits one request away.
     # One attempt only: a human is waiting on the click (the scheduled path is the
     # one that retries for hours).
-    try:
-        await pull_module_source(module_id)
-    except Exception as e:
-        logger.error("module.pre_run_pull_failed", module_id=module_id, error=str(e))
+    if not preview:
+        try:
+            await pull_module_source(module_id)
+        except Exception as e:
+            logger.error("module.pre_run_pull_failed", module_id=module_id, error=str(e))
 
     async with async_session_factory() as session:
         runner = ModuleRunner(session)
@@ -42,6 +48,30 @@ async def _execute_run_background(run_id: int, module_id: int) -> None:
             pass  # anyio cancel scope propagation, silently ignore
         except Exception as e:
             logger.error("module.background_run_failed", run_id=run_id, error=str(e))
+
+
+CAP_KEYS = ("lead_min", "must_see_min", "must_see_max", "recommend_max", "skim_max")
+
+
+def _validated_filter_config(config: dict) -> dict:
+    """Reject invalid cap values while preserving settings the form doesn't edit."""
+    fc = dict(config)
+    style = fc.get("digest_style")
+    if "digest_style" in fc and (not isinstance(style, str) or not style.strip()):
+        raise HTTPException(400, "digest_style must be a non-empty style name")
+    caps = fc.get("caps")
+    if caps is not None:
+        if not isinstance(caps, dict):
+            raise HTTPException(400, "caps must be an object")
+        caps = dict(caps)
+        for key in CAP_KEYS:
+            if key not in caps:
+                continue
+            value = caps[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise HTTPException(400, f"caps.{key} must be a non-negative integer")
+        fc["caps"] = caps
+    return fc
 
 
 class ModuleIn(BaseModel):
@@ -169,12 +199,13 @@ async def create_module(body: ModuleIn, session: AsyncSession = Depends(get_sess
     if body.source not in await _allowed_sources(session):
         raise HTTPException(400, f"Unknown source: {body.source!r}")
     channel_ids = await _validate_channel_ids(session, body.webhook_channel_ids)
+    filter_config = _validated_filter_config(body.filter_config)
     m = AnalysisModule(
         name=body.name,
         description=body.description,
         source=body.source,
         source_ref=body.source_ref,
-        filter_config=body.filter_config,
+        filter_config=filter_config,
         prompt_template_id=body.prompt_template_id,
         provider_id=body.provider_id,
         agent_backend=body.agent_backend,
@@ -209,11 +240,12 @@ async def update_module(
     if body.source != m.source and body.source not in await _allowed_sources(session):
         raise HTTPException(400, f"Unknown source: {body.source!r}")
     channel_ids = await _validate_channel_ids(session, body.webhook_channel_ids)
+    filter_config = _validated_filter_config(body.filter_config)
     m.name = body.name
     m.description = body.description
     m.source = body.source
     m.source_ref = body.source_ref
-    m.filter_config = body.filter_config
+    m.filter_config = filter_config
     m.prompt_template_id = body.prompt_template_id
     m.provider_id = body.provider_id
     m.agent_backend = body.agent_backend
