@@ -33,6 +33,10 @@ SINGLE_INSTANCE_JOB_DEFAULTS = {
 # In-memory view of scheduled jobs currently waiting in the acquire loop.
 _acquire_state: dict[int, dict] = {}
 
+# Last structured source failure (source/date/category only) per source id, so an
+# exhausted acquire alert can say why the day never arrived.
+_last_pull_failure: dict[str, dict] = {}
+
 # Acquire-with-retry (§ scheduled analysis of a polled source).
 # A scheduled task for a polled 'today' source may fire before the day's upstream
 # bundle has landed (GitHub Actions cron can lag hours). Instead of analysing an
@@ -118,10 +122,24 @@ async def poll_source(source_id: str) -> tuple[int, int]:
 
         plugin = source_registry.create(kind, source_label=sc.name, **cfg)
         try:
-            items = await plugin.fetch(since=since)
+            try:
+                items = await plugin.fetch(since=since)
+            except Exception:
+                failure = getattr(plugin, "last_failure", None)
+                if failure:
+                    _last_pull_failure[sc.name] = dict(failure)
+                    logger.warning("scheduler.pull.source_failure", **failure)
+                raise
             latest_date = getattr(plugin, "latest_date", "")
+            failure = getattr(plugin, "last_failure", None)
         finally:
             await plugin.close()
+
+        if failure:
+            _last_pull_failure[sc.name] = dict(failure)
+            logger.warning("scheduler.pull.source_failure", **failure)
+        else:
+            _last_pull_failure.pop(sc.name, None)
 
         if not items:
             # A content monitor may publish a valid empty day. Advance its
@@ -141,8 +159,12 @@ async def poll_source(source_id: str) -> tuple[int, int]:
         service = IngestService(session)
         latest = max(it.collect_date for it in items if it.collect_date)
         ingested, duplicated = await service.ingest_items(items, mode="pull", date=latest)
-        if latest:
-            await advance_watermark(session, sc.name, latest)
+        # Prefer the plugin's verified latest date: it may be newer than any item
+        # (e.g. an older day has items and a newer day is a valid empty day).
+        # The bundle barrier guarantees this never crosses a failed day.
+        advance_to = latest_date or latest
+        if advance_to:
+            await advance_watermark(session, sc.name, advance_to)
             await session.commit()
 
     logger.info(
@@ -151,7 +173,7 @@ async def poll_source(source_id: str) -> tuple[int, int]:
         adapter=kind,
         ingested=ingested,
         duplicated=duplicated,
-        latest_date=latest,
+        latest_date=advance_to,
     )
     return ingested, duplicated
 
@@ -255,9 +277,12 @@ async def _run_module_job(module_id: int, module_name: str) -> None:
                     if attempt < ACQUIRE_MAX_ATTEMPTS
                     else None
                 )
+            _last_pull_failure.pop(source_id, None)
+            pulled_ok = True
             try:
                 await poll_source(source_id)
             except Exception as e:  # a failed pull is one failed attempt, not a crash
+                pulled_ok = False
                 logger.error(
                     "scheduler.acquire.pull_failed",
                     module=module_name,
@@ -265,8 +290,19 @@ async def _run_module_job(module_id: int, module_name: str) -> None:
                     attempt=attempt,
                     error=str(e),
                 )
+            if pulled_ok and _last_pull_failure.get(source_id):
+                pulled_ok = False
+                failure = _last_pull_failure[source_id]
+                logger.warning(
+                    "scheduler.acquire.pull_incomplete",
+                    module=module_name,
+                    source=source_id,
+                    attempt=attempt,
+                    date=failure.get("date", ""),
+                    category=failure.get("category", ""),
+                )
 
-            if await _target_present(module_id):
+            if pulled_ok and await _target_present(module_id):
                 logger.info(
                     "scheduler.acquire.ready",
                     module=module_name,
@@ -440,13 +476,21 @@ async def _record_failed_day(module_id: int, module_name: str) -> None:
     from .core.engine_models import AnalysisModule, AnalysisRun
 
     now = datetime.now(timezone.utc)
-    msg = (
-        f"当天数据未到达:{ACQUIRE_MAX_ATTEMPTS} 次拉取"
-        f"(每 {ACQUIRE_RETRY_SECONDS // 60} 分钟一次)后仍无今日数据,取消当天分析。"
-    )
     async with async_session_factory() as session:
         module = await session.get(AnalysisModule, module_id)
         source_id = module.source if module else ""
+        failure = _last_pull_failure.get(source_id) or {}
+        detail = ""
+        if failure:
+            detail = (
+                f" 最近失败: 源 {failure.get('source', source_id)}, "
+                f"日期 {failure.get('date', '')}, 类别 {failure.get('category', '')}。"
+            )
+        msg = (
+            f"当天数据未到达:{ACQUIRE_MAX_ATTEMPTS} 次拉取"
+            f"(每 {ACQUIRE_RETRY_SECONDS // 60} 分钟一次)后仍无今日数据,取消当天分析。"
+            f"{detail}"
+        )
         run = AnalysisRun(
             module_id=module_id,
             status="failed",

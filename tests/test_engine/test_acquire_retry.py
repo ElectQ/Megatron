@@ -374,3 +374,101 @@ async def test_manual_pull_failure_does_not_sink_the_run():
         sched.poll_source = orig
 
     assert got == "src_dead"
+
+
+@pytest.mark.asyncio
+async def test_acquire_does_not_run_when_pull_raises_even_if_old_target_exists(monkeypatch):
+    calls = {"poll": 0, "run": 0, "fail": 0}
+
+    async def plan(_module_id):
+        return (True, "src1", False)
+
+    async def poll(_source_id):
+        calls["poll"] += 1
+        raise RuntimeError("collector 503")
+
+    async def present(_module_id):
+        return True  # old target-day rows already exist
+
+    async def run(_module_id, _name):
+        calls["run"] += 1
+
+    async def fail(_module_id, _name):
+        calls["fail"] += 1
+
+    monkeypatch.setattr(sched, "_acquire_plan", plan)
+    monkeypatch.setattr(sched, "poll_source", poll)
+    monkeypatch.setattr(sched, "_target_present", present)
+    monkeypatch.setattr(sched, "_do_module_run", run)
+    monkeypatch.setattr(sched, "_record_failed_day", fail)
+    await sched._run_module_job(1, "m")
+
+    assert calls == {"poll": sched.ACQUIRE_MAX_ATTEMPTS, "run": 0, "fail": 1}
+
+
+@pytest.mark.asyncio
+async def test_acquire_does_not_run_when_pull_reports_last_failure(monkeypatch):
+    calls = {"poll": 0, "run": 0, "fail": 0}
+
+    async def plan(_module_id):
+        return (True, "src1", False)
+
+    async def poll(source_id):
+        calls["poll"] += 1
+        sched._last_pull_failure[source_id] = {
+            "source": source_id,
+            "date": "2026-07-11",
+            "category": "day_missing",
+        }
+
+    async def present(_module_id):
+        return True  # old target-day rows already exist
+
+    async def run(_module_id, _name):
+        calls["run"] += 1
+
+    async def fail(_module_id, _name):
+        calls["fail"] += 1
+
+    monkeypatch.setattr(sched, "_acquire_plan", plan)
+    monkeypatch.setattr(sched, "poll_source", poll)
+    monkeypatch.setattr(sched, "_target_present", present)
+    monkeypatch.setattr(sched, "_do_module_run", run)
+    monkeypatch.setattr(sched, "_record_failed_day", fail)
+    try:
+        await sched._run_module_job(1, "m")
+    finally:
+        sched._last_pull_failure.pop("src1", None)
+
+    assert calls == {"poll": sched.ACQUIRE_MAX_ATTEMPTS, "run": 0, "fail": 1}
+
+
+@pytest.mark.asyncio
+async def test_acquire_runs_only_after_a_clean_pull_round(monkeypatch):
+    calls = {"poll": 0, "run": 0, "fail": 0}
+
+    async def plan(_module_id):
+        return (True, "src1", False)
+
+    async def poll(_source_id):
+        calls["poll"] += 1
+        if calls["poll"] == 1:
+            raise RuntimeError("transient 503")
+
+    async def present(_module_id):
+        return True
+
+    async def run(_module_id, _name):
+        calls["run"] += 1
+
+    async def fail(_module_id, _name):
+        calls["fail"] += 1
+
+    monkeypatch.setattr(sched, "_acquire_plan", plan)
+    monkeypatch.setattr(sched, "poll_source", poll)
+    monkeypatch.setattr(sched, "_target_present", present)
+    monkeypatch.setattr(sched, "_do_module_run", run)
+    monkeypatch.setattr(sched, "_record_failed_day", fail)
+    await sched._run_module_job(1, "m")
+
+    assert calls == {"poll": 2, "run": 1, "fail": 0}

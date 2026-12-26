@@ -119,7 +119,25 @@ async def test_manual_single_source_pull_and_rejections(client, monkeypatch):
     monkeypatch.setattr("megatron.scheduler.poll_source", boom)
     r = await client.post("/api/admin/sources/src_one/pull")
     assert r.status_code == 200
-    assert r.json()["ok"] is False and "collector down" in r.json()["error"]
+    assert r.json()["ok"] is False and "RuntimeError" in r.json()["error"]
+
+    # Partial failures must not be reported as a successful manual pull.
+    async def partial(source_id):
+        import megatron.scheduler as scheduler
+
+        scheduler._last_pull_failure[source_id] = {
+            "source": source_id, "date": "2026-07-12", "category": "http_503"
+        }
+        return 2, 1
+
+    monkeypatch.setattr("megatron.scheduler.poll_source", partial)
+    r = await client.post("/api/admin/sources/src_one/pull")
+    assert r.json() == {
+        "ok": False, "source_id": "src_one", "error": "拉取不完整：http_503",
+        "date": "2026-07-12", "ingested": 2, "duplicated": 1,
+    }
+    import megatron.scheduler as scheduler
+    scheduler._last_pull_failure.pop("src_one", None)
 
 
 def _async_return(value):

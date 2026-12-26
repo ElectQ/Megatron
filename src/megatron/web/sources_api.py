@@ -85,7 +85,7 @@ async def arrivals(date: str = "", session: AsyncSession = Depends(get_session))
 async def pull_one(source_id: str, session: AsyncSession = Depends(get_session)):
     """Poll one enabled pull source now (manual operator recovery)."""
     from ..ingest.spec import POLLED_ADAPTERS
-    from ..scheduler import poll_source
+    from ..scheduler import _last_pull_failure, poll_source
 
     sc = await get_source(session, source_id)
     if sc is None:
@@ -97,11 +97,24 @@ async def pull_one(source_id: str, session: AsyncSession = Depends(get_session))
             status_code=400,
             detail=f"Source '{source_id}' uses adapter '{sc.adapter}' and is not pollable",
         )
+    _last_pull_failure.pop(sc.name, None)
     try:
         ingested, duplicated = await poll_source(sc.name)
     except Exception as e:
-        logger.error("sources.manual_pull_failed", source=source_id, error=str(e))
-        return {"ok": False, "source_id": sc.name, "error": str(e)[:500]}
+        failure = _last_pull_failure.get(sc.name)
+        category = (failure or {}).get("category") or type(e).__name__
+        logger.error("sources.manual_pull_failed", source=source_id, category=category)
+        return {"ok": False, "source_id": sc.name, "error": f"拉取失败：{category}"}
+    failure = _last_pull_failure.get(sc.name)
+    if failure:
+        return {
+            "ok": False,
+            "source_id": sc.name,
+            "error": f"拉取不完整：{failure.get('category', 'unknown')}",
+            "date": failure.get("date", ""),
+            "ingested": ingested,
+            "duplicated": duplicated,
+        }
     return {
         "ok": True,
         "source_id": sc.name,
