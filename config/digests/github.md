@@ -4,6 +4,7 @@
 -#}
 ⚡ {{ title }} · {{ date }}
 入库 {{ ingest_total }} · 必看 {{ must_see | length }} · 推荐 {{ recommend | length }}
+共 {{ total }} 条 · 展示 {{ shown }} 条{% if omitted %} · 另有 {{ omitted }} 条未展示{% endif %}
 {% if must_see %}
 
 🔴 **必看**
@@ -29,8 +30,8 @@
   [查看仓库 ↗]({{ it.url }})
 {% endfor %}
 {% endif %}
-{% if trimmed %}
-- …另有 {{ trimmed }} 条，见详情
+{% if omitted %}
+- …另有 {{ omitted }} 条未展示，见详情
 {% endif %}
 {% set link = public_url or day_url %}
 {% if link %}

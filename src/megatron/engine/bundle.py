@@ -29,6 +29,10 @@ logger = get_logger(__name__)
 
 BUNDLE_SCHEMA = "day_bundle_v1"
 
+# Max items shown across the whole push (must_see + recommend), independent of
+# the per-tier caps. 0 = no limit. Stored on the task as filter_config.push_max_items.
+DEFAULT_PUSH_MAX_ITEMS = 5
+
 TIERS = ("must_see_push", "must_see_page", "recommend", "skim", "drop")
 
 # Overflow is demoted one rung, not discarded: the model still judged it worth
@@ -150,6 +154,19 @@ def _rank(item: dict) -> tuple:
 
 def _in(items: list[dict], *tiers: str) -> list[dict]:
     return [i for i in items if i.get("tier") in tiers]
+
+
+def normalize_push_max_items(value) -> int:
+    """Accept a non-negative integer; missing/invalid values use the default 5."""
+    if isinstance(value, bool):
+        return DEFAULT_PUSH_MAX_ITEMS
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_PUSH_MAX_ITEMS
+    if value < 0:
+        return DEFAULT_PUSH_MAX_ITEMS
+    return value
 
 
 def _promote_github_convergence(items: list[dict]) -> None:
@@ -276,6 +293,7 @@ def build_day_bundle(
     title: str = "",
     publishable: bool = False,
     retain_all: bool = False,
+    push_max_items: int = DEFAULT_PUSH_MAX_ITEMS,
 ) -> dict:
     caps = {**DEFAULT_CAPS, **(caps or {})}
     source_names = source_names or {}
@@ -405,6 +423,7 @@ def build_day_bundle(
         "title": title or primary_name or "情报日刊",
         "intent": intent or {},
         "caps": {**caps, "delivered_actual": len(push_item_ids)},
+        "push_max_items": normalize_push_max_items(push_max_items),
         "stats": {
             "ingest_total": len(records),
             "by_source": by_source,
@@ -464,7 +483,9 @@ def sections(bundle: dict) -> dict[str, list[dict]]:
 __all__: list[Any] = [
     "BUNDLE_SCHEMA",
     "DEFAULT_CAPS",
+    "DEFAULT_PUSH_MAX_ITEMS",
     "DELIVERED",
+    "normalize_push_max_items",
     "MUST_SEE",
     "POLITICS",
     "TIERS",

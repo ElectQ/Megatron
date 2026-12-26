@@ -446,7 +446,8 @@ def _bundle(spec: dict, *, day: bool = True) -> dict:
 
 def test_the_push_carries_both_sections():
     text = render_digest(
-        _bundle({"must_see_push": 3, "must_see_page": 3, "recommend": 5, "skim": 40})
+        _bundle({"must_see_push": 3, "must_see_page": 3, "recommend": 5, "skim": 40}),
+        max_items=0,
     )
 
     assert "🔴 **必看**" in text
@@ -496,7 +497,7 @@ def test_a_full_day_fits_the_budget_without_trimming():
         item["one_liner"] = "长" * 80
         item["why_for_me"] = "解" * 70
 
-    text = render_digest(bundle)
+    text = render_digest(bundle, max_items=0)
 
     assert len(text) <= MAX_DIGEST_CHARS
     assert "另有" not in text, "a normal day is never trimmed"
@@ -515,9 +516,118 @@ def test_an_oversized_day_trims_whole_recommendations_and_admits_it():
     assert len(bundle["items"]) == 23, "nothing was removed from the day itself"
 
 
-def test_must_see_is_never_trimmed_for_length():
+def test_must_see_also_obeys_the_total_limit_and_keeps_order():
+    bundle = _bundle({"must_see_push": 8, "recommend": 2})
+
+    text = render_digest(bundle, max_chars=100000)
+
+    assert "共 10 条 · 展示 5 条 · 另有 5 条未展示" in text
+    for n in range(1, 6):
+        assert f"**thing {n} happened**" in text
+    assert "thing 6 happened" not in text
+    assert "🟡 **推荐**" not in text
+    assert len(bundle["items"]) == 10, "the day digest is unchanged"
+
+
+def test_whole_push_limit_combines_must_see_then_recommend_in_order():
+    bundle = _bundle({"must_see_push": 3, "recommend": 10})
+    bundle["push_max_items"] = 5
+
+    text = render_digest(bundle, max_chars=100000)
+
+    assert "共 13 条 · 展示 5 条 · 另有 8 条未展示" in text
+    assert text.count("[原文 ↗]") == 5
+    assert "**thing 10 happened**" not in text
+    # 3 must-see, then the first 2 recommendations
+    assert "**thing 3 happened**" in text
+    assert "thing 4 happened" in text and "thing 5 happened" in text
+
+
+def test_push_limit_larger_than_available_shows_everything_with_stats():
+    bundle = _bundle({"must_see_push": 2, "recommend": 3})
+    bundle["push_max_items"] = 50
+
+    text = render_digest(bundle, max_chars=100000)
+
+    assert "共 5 条 · 展示 5 条" in text
+    assert "未展示" not in text
+    assert text.count("[原文 ↗]") == 5
+
+
+def test_zero_push_limit_means_unlimited():
+    bundle = _bundle({"must_see_push": 2, "recommend": 6})
+    bundle["push_max_items"] = 0
+
+    text = render_digest(bundle, max_chars=100000)
+
+    assert "共 8 条 · 展示 8 条" in text
+    assert "未展示" not in text
+    assert text.count("[原文 ↗]") == 8
+
+
+def test_must_see_is_trimmed_for_length_too():
     bundle = _bundle({"must_see_push": 8, "recommend": 15})
 
-    text = render_digest(bundle, max_chars=700)
+    text = render_digest(bundle, max_chars=700, max_items=0)
 
-    assert all(f"{n}. **" in text for n in range(1, 9)), "必看 survives even a brutal budget"
+    assert len(text) <= 700
+    assert "共 23 条" in text and "展示 " in text and "条未展示" in text
+    assert len(bundle["items"]) == 23, "day digest stays intact"
+
+
+def test_the_whole_push_has_an_item_ceiling_even_without_char_pressure():
+    from megatron.engine.doorbell import MAX_PUSH_ITEMS
+
+    bundle = _bundle({"recommend": 30})
+    text = render_digest(bundle, max_chars=100000)
+
+    assert text.count("thing ") == MAX_PUSH_ITEMS
+    assert f"另有 {30 - MAX_PUSH_ITEMS} 条未展示" in text
+    assert f"共 30 条 · 展示 {MAX_PUSH_ITEMS} 条" in text
+    assert len(bundle["items"]) == 30, "full day digest stays intact"
+
+
+def test_custom_template_without_stats_still_shows_overall_and_omitted_counts():
+    bundle = _bundle({"must_see_push": 2, "recommend": 10})
+    body = "⚡ {{ title }}\n{% for it in recommend %}- {{ it.title }}\n{% endfor %}"
+
+    text = render_digest(bundle, max_chars=5000, body=body)
+
+    assert "共 12 条，展示 5 条，另有 7 条未展示" in text
+    assert len(bundle["items"]) == 12, "nothing is removed from the day itself"
+
+
+def test_old_db_template_using_trimmed_gets_stats_without_losing_omitted():
+    bundle = _bundle({"must_see_push": 8, "recommend": 5})
+    old_body = (
+        "⚡ {{ title }}\n"
+        "{% for it in must_see %}{{ loop.index }}. {{ it.title }}\n{% endfor %}"
+        "{% for it in recommend %}- {{ it.title }}\n{% endfor %}"
+        "{% if trimmed %}- …另有 {{ trimmed }} 条，见详情{% endif %}"
+    )
+
+    text = render_digest(bundle, max_chars=5000, body=old_body)
+
+    assert "另有 8 条" in text
+    assert "共 13 条，展示 5 条" in text
+    assert len(bundle["items"]) == 13
+
+
+def test_build_bundle_stores_normalized_push_limit():
+    bundle = _bundle({"must_see_push": 1})
+    assert bundle["push_max_items"] == 5, "default is 5"
+
+    from megatron.engine.bundle import build_day_bundle
+
+    low = build_day_bundle(
+        date="2026-07-12", run_id=1, records=[rec("1")],
+        llm_output={"items": [llm_item("1", "must_see_push")]},
+        push_max_items=0,
+    )
+    assert low["push_max_items"] == 0, "0 means unlimited"
+    bad = build_day_bundle(
+        date="2026-07-12", run_id=1, records=[rec("1")],
+        llm_output={"items": [llm_item("1", "must_see_push")]},
+        push_max_items=-3,
+    )
+    assert bad["push_max_items"] == 5

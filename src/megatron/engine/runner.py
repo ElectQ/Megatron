@@ -608,7 +608,7 @@ class ModuleRunner:
         """
         from ..config import get_day_token
         from ..core.sysconfig import is_local_base_url, resolve_base_url
-        from .bundle import build_day_bundle
+        from .bundle import DEFAULT_PUSH_MAX_ITEMS, build_day_bundle
         from .doorbell import render_doorbell
         from .validate import validate_output
 
@@ -653,6 +653,7 @@ class ModuleRunner:
             title=fc.get("title", ""),
             publishable=publishable,
             retain_all=bool(fc.get("retain_all")),
+            push_max_items=fc.get("push_max_items", DEFAULT_PUSH_MAX_ITEMS),
         )
         bundle["schema_errors"] = schema_errors
         if llm_output.get("llm_debug"):
@@ -1464,15 +1465,20 @@ def _mark_preview(result: dict) -> None:
 def analysis_result_for(run, result: dict, module_name: str = ""):
     """Build the channel-facing result from a stored run, without re-analysis."""
     from ..plugins.webhooks.base import AnalysisResult
-    from .bundle import BUNDLE_SCHEMA, push_items
+    from .bundle import BUNDLE_SCHEMA, DEFAULT_PUSH_MAX_ITEMS, normalize_push_max_items, push_items
 
     result = result or {}
     is_bundle = result.get("schema") == BUNDLE_SCHEMA
+    items = push_items(result) if is_bundle else result.get("items", [])
+    if is_bundle:
+        limit = normalize_push_max_items(result.get("push_max_items", DEFAULT_PUSH_MAX_ITEMS))
+        if limit > 0:
+            items = items[:limit]
     return AnalysisResult(
         briefing=result.get("briefing", ""),
         # For a bundle the channels only ever see the capped push subset; the
         # rest of the day lives on the day page.
-        items=push_items(result) if is_bundle else result.get("items", []),
+        items=items,
         raw=result,
         run_id=run.id,
         module_name=module_name,

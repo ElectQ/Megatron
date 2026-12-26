@@ -59,6 +59,10 @@ def _validated_filter_config(config: dict) -> dict:
     style = fc.get("digest_style")
     if "digest_style" in fc and (not isinstance(style, str) or not style.strip()):
         raise HTTPException(400, "digest_style must be a non-empty style name")
+    if "push_max_items" in fc:
+        value = fc["push_max_items"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise HTTPException(400, "push_max_items must be a non-negative integer")
     caps = fc.get("caps")
     if caps is not None:
         if not isinstance(caps, dict):

@@ -17,6 +17,7 @@ async def test_task_editor_shows_existing_caps_template_and_previous_day(monkeyp
             "output_mode": "day_bundle", "time_mode": "previous_day",
             "caps": {"must_see_max": 8, "fallback_promote": True},
             "digest_style": "github", "filters": [{"name": "dedup"}],
+            "push_max_items": 3,
         },
         "provider_id": 1, "prompt_template_id": 1, "webhook_channel_ids": [],
         "agent_backend": "none", "tools_config": [], "schedule_cron": "", "enabled": True,
@@ -44,6 +45,7 @@ async def test_task_editor_shows_existing_caps_template_and_previous_day(monkeyp
     assert 'value="previous_day" class="radio radio-xs" checked' in html
     assert '"fallback_promote": true' in html and '"name": "dedup"' in html
     assert 'filters: []' not in html
+    assert 'name="push_max_items"' in html and 'value="3"' in html
 
 
 @pytest.mark.asyncio
@@ -83,3 +85,51 @@ async def test_module_save_validates_caps_and_preserves_other_filter_fields():
             assert (await client.put(f"/api/admin/modules/{mid}", json=body)).status_code == 400
         async with async_session_factory() as s:
             assert (await s.get(AnalysisModule, mid)).filter_config["digest_style"] == "feed"
+
+
+@pytest.mark.asyncio
+async def test_module_save_validates_and_preserves_push_max_items():
+    async with async_session_factory() as s:
+        provider = LLMProvider(name="p-limit", model="m", api_key="x")
+        prompt = PromptTemplate(name="q-limit", template="t")
+        s.add_all([provider, prompt])
+        await s.flush()
+        module = AnalysisModule(
+            name="brief-limit", source="twitter", provider_id=provider.id,
+            prompt_template_id=prompt.id, filter_config={
+                "output_mode": "day_bundle", "digest_style": "digest",
+                "title": "keep me",
+                "caps": {"must_see_max": 8, "recommend_max": 15},
+            },
+        )
+        s.add(module)
+        await s.commit()
+        mid, provider_id, prompt_id = module.id, provider.id, prompt.id
+    body = {
+        "name": "brief-limit", "source": "twitter", "prompt_template_id": prompt_id,
+        "provider_id": provider_id,
+        "filter_config": {
+            "output_mode": "day_bundle", "digest_style": "digest",
+            "title": "keep me", "caps": {"must_see_max": 8, "recommend_max": 15},
+            "push_max_items": 3,
+        },
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": "Bearer dev-admin-token-change-me"}) as client:
+        response = await client.put(f"/api/admin/modules/{mid}", json=body)
+        assert response.status_code == 200, response.text
+        async with async_session_factory() as s:
+            fc = (await s.get(AnalysisModule, mid)).filter_config
+        assert fc["push_max_items"] == 3
+        assert fc["title"] == "keep me"
+        assert fc["caps"] == {"must_see_max": 8, "recommend_max": 15}
+        # 0 means unlimited and remains explicit.
+        body["filter_config"]["push_max_items"] = 0
+        assert (await client.put(f"/api/admin/modules/{mid}", json=body)).status_code == 200
+        async with async_session_factory() as s:
+            assert (await s.get(AnalysisModule, mid)).filter_config["push_max_items"] == 0
+        for bad in (-1, "3", True):
+            body["filter_config"]["push_max_items"] = bad
+            assert (await client.put(f"/api/admin/modules/{mid}", json=body)).status_code == 400
+        async with async_session_factory() as s:
+            assert (await s.get(AnalysisModule, mid)).filter_config["push_max_items"] == 0

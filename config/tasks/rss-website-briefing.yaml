@@ -20,6 +20,7 @@ filter_config:
   max_items: 0
   filters: []
   title: rss-website
+  push_max_items: 5
   intent:
     primary: [安全研究, 漏洞与攻击手法, 安全工具与工程实践]
     secondary: [AI 安全, 云与基础设施, 逆向与取证, 产品安全动态]

@@ -267,8 +267,12 @@
                             {% for d in digests %}<option value="{{ d.style }}" {{ 'selected' if d.style == style else '' }}>{{ d.display_name }}{% if not d.is_active %}（未启用）{% endif %}</option>{% endfor %}
                         </select>
                     </div>
+                    <div>
+                        <label for="push-max-items" class="field-label">推送总条数上限</label>
+                        <input id="push-max-items" name="push_max_items" type="number" min="0" step="1" class="input input-bordered w-full" value="{{ fc.get('push_max_items', 5) }}" placeholder="默认：5">
+                    </div>
                 </div>
-                <p class="text-xs text-muted mt-2">留空继承全局策略；上限填 0 表示不限制，下限填 0 表示不强制补足。下限过高可能使实际数量超过上限。模板可在摘要模板页面编辑。</p>
+                <p class="text-xs text-muted mt-2">留空继承全局策略；上限填 0 表示不限制，下限填 0 表示不强制补足。下限过高可能使实际数量超过上限。推送总条数上限独立于分档，统计必看+推荐合计，默认 5；填 0 表示不限制。模板可在摘要模板页面编辑。</p>
             </fieldset>
             {% endif %}
 
@@ -376,6 +380,18 @@ document.getElementById('module-form').addEventListener('submit', async (e) => {
         }
         if (Object.keys(caps).length) filter_config.caps = caps;
         else delete filter_config.caps;
+        if (fd.has('push_max_items')) {
+            const rawLimit = (fd.get('push_max_items') || '').trim();
+            if (rawLimit === '') delete filter_config.push_max_items;
+            else {
+                const limit = Number(rawLimit);
+                if (!Number.isInteger(limit) || limit < 0) {
+                    MG.showError('form-result', '推送总条数上限必须是 ≥ 0 的整数。');
+                    return;
+                }
+                filter_config.push_max_items = limit;
+            }
+        }
     }
     delete filter_config.target_date;
     delete filter_config.date_from;

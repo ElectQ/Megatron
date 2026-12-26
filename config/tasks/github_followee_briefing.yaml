@@ -12,6 +12,7 @@ filter_config:
   output_mode: day_bundle
   max_items: 0
   title: GitHub 关注流
+  push_max_items: 5
   # GitHub 专用分档模板：仓库介绍 + 原仓库地址。
   digest_style: github
   intent:
