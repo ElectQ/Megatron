@@ -13,5 +13,5 @@ filter_config:
   # 单次要求模型回填上百条 JSON 容易撞输出上限；分批分析后统一全局排序。
   analysis_batch_size: 25
   max_items: 0
-  push_max_items: 5
+  push_max_items: 0
   filters: []

@@ -28,10 +28,9 @@ from pathlib import Path
 
 from .bundle import DEFAULT_PUSH_MAX_ITEMS, normalize_push_max_items, push_sections
 
-# DingTalk's is the tightest limit of the shipped channels (~4500 chars, beyond
-# which it splits into several messages). Stay under it, with room for the header
-# and the footer.
-MAX_DIGEST_CHARS = 3800
+# Long digests are split by the webhook channels at item boundaries. This budget
+# keeps the whole daily push intact before channel-specific splitting.
+MAX_DIGEST_CHARS = 20000
 
 # Default whole-push limit (independent of tier caps); override per task via
 # filter_config.push_max_items. 0 means unlimited.
