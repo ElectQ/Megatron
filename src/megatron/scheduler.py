@@ -880,7 +880,7 @@ async def _recover_missed_today_modules(now: datetime) -> None:
                 select(AnalysisRun.id)
                 .where(
                     AnalysisRun.module_id == module.id,
-                    AnalysisRun.triggered_by == "schedule",
+                    AnalysisRun.triggered_by.not_in(("test", "preview")),
                     AnalysisRun.started_at >= prev,
                 )
                 .limit(1)
