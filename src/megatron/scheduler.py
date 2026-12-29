@@ -15,6 +15,8 @@ _scheduler: AsyncIOScheduler | None = None
 
 MODULE_JOB_PREFIX = "module_"
 PULL_JOB_PREFIX = "pull_"
+UPSTREAM_DISPATCH_JOB_ID = "upstream_dispatch"
+UPSTREAM_DISPATCH_CRON = "30 23 * * *"  # 07:30 Asia/Shanghai
 
 DEFAULT_PULL_CRON = "0 6 * * *"
 
@@ -319,6 +321,10 @@ async def _run_module_job(module_id: int, module_name: str) -> None:
                 attempt=attempt,
                 of=ACQUIRE_MAX_ATTEMPTS,
             )
+            if attempt == 1:
+                from .engine.upstream_dispatch import dispatch_missing_bundle_sources
+
+                await dispatch_missing_bundle_sources(source_id)
             if attempt < ACQUIRE_MAX_ATTEMPTS:
                 await asyncio.sleep(ACQUIRE_RETRY_SECONDS)
 
@@ -826,8 +832,24 @@ def start_scheduler() -> None:
     scheduler.start()
 
     async def _load_all():
+        from zoneinfo import ZoneInfo
+
+        from .engine.upstream_dispatch import dispatch_missing_bundle_sources
+
         await _load_module_schedules(scheduler)
         await _load_pull_jobs(scheduler)
+        scheduler.add_job(
+            dispatch_missing_bundle_sources,
+            CronTrigger.from_crontab(UPSTREAM_DISPATCH_CRON, timezone=SCHEDULER_TIMEZONE),
+            id=UPSTREAM_DISPATCH_JOB_ID,
+            name="dispatch missing upstream bundles",
+            replace_existing=True,
+            **SINGLE_INSTANCE_JOB_DEFAULTS,
+        )
+        now = _utcnow()
+        if now.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%H:%M") >= "07:30":
+            await dispatch_missing_bundle_sources()
+        await _recover_missed_today_modules(now)
 
     loop = asyncio.get_event_loop()
     if loop.is_running():
@@ -835,6 +857,42 @@ def start_scheduler() -> None:
     else:
         asyncio.run(_load_all())
     logger.info("scheduler.started")
+
+
+async def _recover_missed_today_modules(now: datetime) -> None:
+    """Resume today's scheduled acquisitions after a process restart."""
+    import asyncio
+
+    from .core.engine_models import AnalysisModule, AnalysisRun
+
+    async with async_session_factory() as session:
+        modules = (
+            await session.execute(
+                select(AnalysisModule).where(AnalysisModule.enabled.is_(True))
+            )
+        ).scalars().all()
+        for module in modules:
+            cron = (module.schedule_cron or "").strip()
+            prev = previous_fire_time(cron, now) if cron else None
+            if prev is None or prev.date() != now.date():
+                continue
+            exists = await session.scalar(
+                select(AnalysisRun.id)
+                .where(
+                    AnalysisRun.module_id == module.id,
+                    AnalysisRun.triggered_by == "schedule",
+                    AnalysisRun.started_at >= prev,
+                )
+                .limit(1)
+            )
+            if exists is None:
+                logger.warning(
+                    "scheduler.module.recovering_missed_fire",
+                    module=module.name,
+                    module_id=module.id,
+                    previous_fire=prev.isoformat(),
+                )
+                asyncio.create_task(_run_module_job(module.id, module.name))
 
 
 def shutdown_scheduler() -> None:

@@ -40,6 +40,10 @@ schedule_expect:
 
 config:
   index_url: https://raw.githubusercontent.com/ElectQ/Soundwave/master/bundles/index.json
+  workflow_dispatch:
+    repo: ElectQ/Soundwave
+    workflow: crawl.yml
+    ref: master
 
   # 一次最多回补几天（冷启动/停机后追赶用）
   max_days: 7

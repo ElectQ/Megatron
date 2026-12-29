@@ -50,6 +50,10 @@ schedule_expect:
 
 config:
   index_url: https://raw.githubusercontent.com/ElectQ/Sentinel-gh/main/bundles/index.json
+  workflow_dispatch:
+    repo: ElectQ/Sentinel-gh
+    workflow: daily-pulse.yml
+    ref: main
 
   # 「新晋雷达」(你关注的人新关注了谁) 要不要上公开页。默认 true。
   # 它安全是有构造保证的:采集侧的 follow 事件只带**被关注者**,不带关注者

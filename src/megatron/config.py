@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     master_key: str = ""
     # Empty means "generate a random one at first boot and log it" (see bootstrap).
     admin_password: str = ""
+    github_actions_token: str = ""
 
     database_url: str = "sqlite+aiosqlite:///./megatron.db"
 
